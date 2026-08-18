@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+import glob
 import io
 import os
 import sys
@@ -85,16 +86,31 @@ def _clear(path):
     os.makedirs(path, exist_ok=True)
 
 
+def _guess_target() -> str:
+    """Formda onerilecek svodnaya tablo yolu: $SMETA_TARGET > work/target > bos."""
+    env = os.environ.get("SMETA_TARGET", "")
+    if env and os.path.isfile(env):
+        return env
+    found = sorted(glob.glob(os.path.join(WORK, "target", "*.xlsx")))
+    return found[0] if found else ""
+
+
+def _guess_srcdir() -> str:
+    """Formda onerilecek smeta klasoru: $SMETA_SOURCES > work/sources > bos."""
+    env = os.environ.get("SMETA_SOURCES", "")
+    if env and os.path.isdir(env):
+        return env
+    d = os.path.join(WORK, "sources")
+    return d if glob.glob(os.path.join(d, "*.xlsx")) else ""
+
+
 # ------------------------------------------------------------------- rotalar
 @app.route("/")
 def index():
-    # varsayılan yolları öner (kullanıcının mevcut düzeni)
-    desktop = os.path.join(os.path.expanduser("~"), "Desktop")
-    guess_t = os.path.join(desktop, "902-ТУ. Сводная таблица предложений.xlsx")
-    guess_s = os.path.join(desktop, "Teklifler")
+    # varsayilan yollari oner; hicbiri yoksa alanlar bos kalir
     return render_template("index.html",
-                           default_target=guess_t if os.path.exists(guess_t) else "",
-                           default_srcdir=guess_s if os.path.isdir(guess_s) else "",
+                           default_target=_guess_target(),
+                           default_srcdir=_guess_srcdir(),
                            max_mb=MAX_MB, last=LAST)
 
 

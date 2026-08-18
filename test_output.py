@@ -35,7 +35,15 @@ REF_COL = "R"                    # kaynak referansı
 STYLE_SRC = "Q"                  # R'nin biçimini kopyaladığı sütun
 ALLOWED = PRICE_COLS + (REF_COL,)
 HERE = os.path.dirname(os.path.abspath(__file__))
-DEFAULT_ORIG = r"C:\Users\Atmaca_a\Desktop\902-ТУ. Сводная таблица предложений.xlsx"
+
+
+def default_orig() -> str:
+    """Orijinal svodnaya tablo: $SMETA_TARGET, yoksa work/target icindeki ilk .xlsx."""
+    env = os.environ.get("SMETA_TARGET")
+    if env:
+        return env
+    found = sorted(glob.glob(os.path.join(HERE, "work", "target", "*.xlsx")))
+    return found[0] if found else ""
 
 
 def cells_of(sheet_xml: str) -> dict[str, str]:
@@ -290,7 +298,7 @@ if __name__ == "__main__":
     if len(sys.argv) >= 3:
         o, n = sys.argv[1], sys.argv[2]
     else:
-        o = DEFAULT_ORIG
+        o = default_orig()
         files = sorted(glob.glob(os.path.join(HERE, "output", "*ЗАПОЛНЕНО*.xlsx")) +
                        glob.glob(os.path.join(HERE, "output", "TEST_patch.xlsx")),
                        key=os.path.getmtime)
@@ -299,6 +307,9 @@ if __name__ == "__main__":
             raise SystemExit(1)
         n = files[-1]
     if not os.path.isfile(o):
-        print(f"orijinal bulunamadi: {o}")
+        print(f"orijinal bulunamadi: {o or '(yol verilmedi)'}\n"
+              "  python test_output.py <orijinal.xlsx> <cikti.xlsx>\n"
+              "  ya da SMETA_TARGET ortam degiskenini verin / dosyayi"
+              " work/target icine koyun.")
         raise SystemExit(1)
     raise SystemExit(main(o, n))

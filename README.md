@@ -177,8 +177,8 @@ smeta_app/
 import urllib.request, json
 
 body = json.dumps({
-    "target_path": r"C:\...\902-ТУ. Сводная таблица предложений.xlsx",
-    "src_dir":     r"C:\...\Teklifler",
+    "target_path": r"D:\Смета\Сводная таблица предложений.xlsx",
+    "src_dir":     r"D:\Смета\Подписанные сметы",
     "min_sim": 0.60,
     "max_use": 12,
 }).encode()
@@ -195,6 +195,23 @@ import core
 res = core.run(target_path, src_dir, out_xlsx, out_md, min_sim=0.60, max_use=12)
 print(res["stats"], res["totals"], res["yellow_cells"])
 ```
+
+### Пути для проверочных скриптов
+
+`run_via_ui.py`, `test_http.py` и `test_output.py` не содержат путей к вашим
+файлам. Каждый берёт их в таком порядке:
+
+1. аргументы командной строки — `python test_http.py <сводная.xlsx> <папка_со_сметами>`
+2. переменные окружения `SMETA_TARGET` и `SMETA_SOURCES`
+3. папки `work/target` и `work/sources` рядом с программой
+
+```powershell
+$env:SMETA_TARGET  = "D:\Смета\Сводная таблица предложений.xlsx"
+$env:SMETA_SOURCES = "D:\Смета\Подписанные сметы"
+python test_http.py
+```
+
+Если ничего не найдено, скрипт останавливается с подсказкой, а не падает.
 
 ---
 

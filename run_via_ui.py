@@ -5,6 +5,8 @@ form POST /process (mode=paths) -> 302 -> /result
 
 Yalnizca 127.0.0.1 ile konusur, disari cikmaz.
 """
+import glob
+import os
 import re
 import sys
 import urllib.error
@@ -14,8 +16,36 @@ import urllib.request
 sys.stdout.reconfigure(encoding="utf-8")
 
 BASE = "http://127.0.0.1:5000"
-TGT = r"C:\Users\Atmaca_a\Desktop\902-ТУ. Сводная таблица предложений.xlsx"
-SRC = r"C:\Users\Atmaca_a\Desktop\Teklifler"
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def default_target() -> str:
+    """Сводная таблица: $SMETA_TARGET, иначе первый .xlsx в work/target."""
+    env = os.environ.get("SMETA_TARGET")
+    if env:
+        return env
+    found = sorted(glob.glob(os.path.join(HERE, "work", "target", "*.xlsx")))
+    return found[0] if found else ""
+
+
+def default_sources() -> str:
+    """Папка со сметами: $SMETA_SOURCES, иначе work/sources."""
+    return os.environ.get("SMETA_SOURCES") or os.path.join(HERE, "work", "sources")
+
+
+# Yol sirasi: komut satiri > ortam degiskeni > work/ klasoru
+TGT = sys.argv[1] if len(sys.argv) > 1 else default_target()
+SRC = sys.argv[2] if len(sys.argv) > 2 else default_sources()
+
+if not TGT or not os.path.isfile(TGT):
+    raise SystemExit(
+        "Не найдена сводная таблица.\n"
+        "  python run_via_ui.py <сводная.xlsx> <папка_со_сметами>\n"
+        "  либо задайте SMETA_TARGET и SMETA_SOURCES,\n"
+        "  либо положите файлы в work/target и work/sources."
+    )
+if not os.path.isdir(SRC):
+    raise SystemExit(f"Не найдена папка со сметами: {SRC}")
 
 # 1) Formu gonder — tarayicidaki alanlarla birebir ayni degerler
 fields = {
