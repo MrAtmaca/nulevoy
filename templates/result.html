@@ -1,0 +1,163 @@
+{% extends "base.html" %}
+{% block title %}Результат заполнения{% endblock %}
+{% block body %}
+
+<div class="card">
+  <h1>Готово</h1>
+  <p class="lead">Расчёт от {{ r.when }} · порог {{ r.min_sim }}% · до {{ r.max_use }} расценок в среднем</p>
+
+  <div class="dl">
+    <a class="btn primary" href="{{ url_for('download', kind='xlsx') }}">⤓ Скачать заполненный .xlsx</a>
+    <a class="btn" href="{{ url_for('download', kind='md') }}">⤓ Отчёт (.md)</a>
+    <a class="btn ghost" href="{{ url_for('index') }}">← Новый расчёт</a>
+  </div>
+
+  <div class="kpis">
+    <div class="kpi">
+      <b>{{ r.stats.filled }}<span>/{{ r.stats.targets }}</span></b>
+      <small>позиций заполнено</small>
+    </div>
+    <div class="kpi {% if r.stats.yellow %}warn{% endif %}">
+      <b>{{ r.stats.yellow }}</b>
+      <small>жёлтых ячеек (без цены)</small>
+    </div>
+    <div class="kpi {% if r.broken %}bad{% else %}ok{% endif %}">
+      <b>{{ r.broken|length }}</b>
+      <small>нарушенных формул</small>
+    </div>
+    <div class="kpi {% if r.violations %}bad{% else %}ok{% endif %}">
+      <b>{{ r.violations|length }}</b>
+      <small>изменений вне {{ r.cols.mat }}/{{ r.cols.smr }}/{{ r.cols.kos }}/{{ r.cols.ref }}</small>
+    </div>
+    <div class="kpi">
+      <b>{{ r.stats.sources_used }}</b>
+      <small>расценок в базе</small>
+    </div>
+  </div>
+
+  <table class="totals">
+    <tr>
+      <th>Материалы ({{ r.cols.mat }})</th>
+      <th>СМР ({{ r.cols.smr }})</th>
+      <th>Косвенные ({{ r.cols.kos }})</th>
+      <th class="grand">Всего</th>
+    </tr>
+    <tr>
+      <td>{{ r.totals.mat|money }}</td>
+      <td>{{ r.totals.smr|money }}</td>
+      <td>{{ r.totals.kos|money }}</td>
+      <td class="grand">{{ r.totals.all|money }} ₽</td>
+    </tr>
+  </table>
+  <p class="hint">
+    Изменены <b>только</b> столбцы
+    <code>{{ r.cols.mat }}/{{ r.cols.smr }}/{{ r.cols.kos }}</code> (цены)
+    и <code>{{ r.cols.ref }}</code> (источник расценки) —
+    остальной файл побайтово соответствует исходному.
+    {% if r.cols.tot %}Формула «Всего» (<code>{{ r.cols.tot }}</code>){% endif %}
+    и «Стоимость всего» пересчитываются самим Excel.
+    Оформление <code>{{ r.cols.ref }}</code> скопировано со столбца
+    <code>{{ r.cols.tot or r.cols.kos }}</code>.
+    {% if r.violations %}<br><b class="ymark">Внимание:</b> {{ r.violations|join(', ') }}{% endif %}
+  </p>
+</div>
+
+{% if r.unmatched %}
+<div class="card warnbox">
+  <h3><span class="ymark">Жёлтым</span> — без аналога, цена не подставлена</h3>
+  <ul>
+    {% for u in r.unmatched %}
+    <li><b>стр. {{ u.row }}</b> ({{ u.unit }}) — {{ u.name }}<br>
+        <small>{{ u.reason }}</small></li>
+    {% endfor %}
+  </ul>
+  <p class="hint">Ячейки: {{ r.yellow|join(', ') }}</p>
+</div>
+{% endif %}
+
+{% if r.flags %}
+<div class="card warnbox">
+  <h3>Требуют проверки — отклонение &gt;±60% от всех предложений</h3>
+  <p class="hint">Это не ошибка расчёта, а реальный разброс цен в сметах. Стоит взглянуть вручную.</p>
+  <table class="grid">
+    <tr><th>Стр.</th><th>Наименование</th><th>Расчёт</th>
+        {% for c in r.cols.offers %}<th>{{ c }}</th>{% endfor %}<th>Откл.</th></tr>
+    {% for f in r.flags %}
+    <tr>
+      <td>{{ f.row }}</td>
+      <td class="nm">{{ f.name }}</td>
+      <td class="num">{{ f.calc|money }}</td>
+      {% for o in f.offers %}<td class="num">{{ o|money }}</td>{% endfor %}
+      <td class="num">
+        {%- for d in f.devs -%}
+          {% if d is not none %}{{ '%+.0f'|format(d) }}%{% else %}—{% endif %}{% if not loop.last %} / {% endif %}
+        {%- endfor -%}
+      </td>
+    </tr>
+    {% endfor %}
+  </table>
+</div>
+{% endif %}
+
+<div class="card">
+  <h3>Все позиции <small>({{ r.rows|length }})</small></h3>
+  <input class="filter" id="q" type="search" placeholder="Фильтр по наименованию, методу или источнику…">
+  <div class="scroll">
+    <table class="grid" id="rows">
+      <thead>
+      <tr>
+        <th>Стр.</th><th>№</th><th>Наименование работ</th><th>Ед.</th><th>Кол-во</th>
+        <th>Материалы</th><th>СМР</th><th>Косв.</th><th>Всего</th>
+        <th>Метод</th><th>Источник</th>
+      </tr>
+      </thead>
+      <tbody>
+      {% for x in r.rows %}
+      <tr class="{% if x.mat is none %}empty{% endif %}">
+        <td>{{ x.row }}</td>
+        <td>{{ x.no }}</td>
+        <td class="nm" title="{{ x.name }}">{{ x.name }}</td>
+        <td>{{ x.unit }}</td>
+        <td class="num">{{ x.qty|money }}</td>
+        <td class="num">{{ x.mat|money }}</td>
+        <td class="num">{{ x.smr|money }}</td>
+        <td class="num">{{ x.kos|money }}</td>
+        <td class="num b">{% if x.mat is not none %}{{ (x.mat + x.smr + x.kos)|money }}{% else %}—{% endif %}</td>
+        <td><span class="tag">{{ x.mode }}</span></td>
+        <td class="src" title="{{ x.ref }}">
+          {% if x.used %}<b>{{ x.used }}</b> расц.: {% endif %}{{ x.ref }}
+        </td>
+      </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+
+<div class="card muted">
+  <h3>Прочитанные сметы</h3>
+  <table class="grid small">
+    <tr><th>Файл</th><th>Тендер</th><th>Контрагент</th><th>Позиций</th></tr>
+    {% for s in r.src_report %}
+    <tr class="{% if s.note != 'ok' %}empty{% endif %}">
+      <td class="nm">{{ s.file }}</td>
+      <td>{{ s.tender or '—' }}</td>
+      <td>{{ s.contractor or '—' }}</td>
+      <td class="num">{{ s.items }}{% if s.note != 'ok' %} <small>({{ s.note }})</small>{% endif %}</td>
+    </tr>
+    {% endfor %}
+  </table>
+</div>
+
+{% endblock %}
+
+{% block scripts %}
+<script>
+document.getElementById('q').addEventListener('input', function (e) {
+  var v = e.target.value.toLowerCase();
+  document.querySelectorAll('#rows tbody tr').forEach(function (tr) {
+    tr.style.display = tr.textContent.toLowerCase().indexOf(v) > -1 ? '' : 'none';
+  });
+});
+</script>
+{% endblock %}

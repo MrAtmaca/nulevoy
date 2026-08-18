@@ -1,0 +1,15 @@
+<div class="params">
+  <label class="inline">Порог схожести наименований
+    <span class="row">
+      <input type="range" name="min_sim" min="30" max="95" step="5" value="60"
+             oninput="this.nextElementSibling.textContent=this.value+'%'">
+      <output>60%</output>
+    </span>
+    <small>Ниже — больше совпадений, но рискованнее. 60% — проверенное значение.</small>
+  </label>
+
+  <label class="inline">Макс. расценок в среднем
+    <input type="number" name="max_use" min="1" max="100" value="12">
+    <small>Сколько похожих расценок усреднять по одной позиции.</small>
+  </label>
+</div>

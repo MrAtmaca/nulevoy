@@ -1,0 +1,748 @@
+# -*- coding: utf-8 -*-
+"""
+Çekirdek motor: imzalanmış sözleşme smetalarındaki birim fiyatları kullanarak
+ihale karşılaştırma tablosunun "Расчетная стоимость" bölümünü doldurur.
+
+TAMAMEN YEREL ÇALIŞIR. Ağ erişimi yoktur, hiçbir veri dışarıya gönderilmez.
+Bu modül yalnızca dosya sistemi okur/yazar.
+
+Hedef tablo sütunları (alt başlık satırından otomatik bulunur):
+  Материалы          -> birim fiyat        (yazılır)
+  СМР                -> birim fiyat        (yazılır)
+  Косвенные расходы  -> birim fiyat        (yazılır)
+  referans sütunu    -> kaynak smeta adı   (yazılır; biçimi «Всего»/Q'dan kopya)
+  diğer HER ŞEY      -> DOKUNULMAZ
+
+KATI KURAL: hedef dosyada yalnızca Материалы / СМР / Косвенные расходы
+(J/K/L) ve referans sütunu (R) hücrelerine yazılır. Başka hiçbir hücre,
+satır, sütun, formül, başlık veya birleştirilmiş alan değiştirilmez.
+
+R sütununun görünümü: her satırda Q sütunundaki hücrenin biçim indeksi
+(font, dolgu, kenarlık, hizalama) aynen kopyalanır — başlık, lot, bölüm ve
+kalem satırları Q ile birebir aynı görünür. Sütun genişliği de Q kadardır.
+"""
+from __future__ import annotations
+
+import glob
+import os
+import re
+import zipfile
+from copy import copy
+from statistics import mean
+
+import openpyxl
+from openpyxl.styles import PatternFill
+from openpyxl.utils import get_column_letter
+
+import xlsx_patch
+
+# --------------------------------------------------------------------- ayarlar
+MIN_SIM_DEFAULT = 0.60     # isim benzerliği eşiği
+MAX_USE_DEFAULT = 12       # ortalamaya girecek azami reçete sayısı
+NEAR_FALLBACK = 0.45       # eşik altı "en yakın analog" tabanı
+EPS = 0.02                 # karşılıklı eşleşmede yakın skor toleransı
+
+YELLOW = PatternFill(fill_type="solid", start_color="FFFFFF00", end_color="FFFFFF00")
+
+# ------------------------------------------------------------------ benzerlik
+STOP = set("""и в на с по для при из до от к не или а также т ч тч включая учетом
+том числе всего шт компл м м2 м3 мм см кг т руб под над за это его их что как
+необходимости требуется случае объем объема объеме виды вида все всех""".split())
+
+
+def toks(s: str) -> list[str]:
+    s = str(s).lower().replace("ё", "е")
+    s = re.sub(r"[^\wа-я0-9]+", " ", s)
+    return [w[:6] for w in s.split() if w not in STOP and len(w) >= 3]
+
+
+def sim(a: str, b: str) -> float:
+    """Dice katsayısı: 0..1 arası isim benzerliği."""
+    A, B = set(toks(a)), set(toks(b))
+    if not A or not B:
+        return 0.0
+    return 2 * len(A & B) / (len(A) + len(B))
+
+
+# ölçü birimi normalizasyonu
+UNIT_ALIAS = {
+    "м": "m", "пог.м": "m", "погм": "m", "п.м": "m", "м.п": "m", "пм": "m",
+    "м2": "m2", "м²": "m2", "м3": "m3", "м³": "m3",
+    "т": "t", "тн": "t", "кг": "kg",
+    "шт": "ea", "компл": "set", "комп": "set",
+    "мес": "mo", "л": "l", "м/час": "h", "маш/час": "h",
+}
+
+
+def ubase(u) -> str:
+    return UNIT_ALIAS.get(str(u).strip().lower().replace(" ", ""), str(u).strip().lower())
+
+
+# ------------------------------------------------- anlamsal eşleşme kuralları
+# Otomatik isim benzerliğinin yakalayamadığı, ancak aynı işi ifade eden kalemler.
+# Satır numarasına DEĞİL kalem ADINA bağlıdır; böylece başka tablolarda da çalışır.
+# (hedef_ad_regex, kaynak_ad_regex, gerekli_birim | None, açıklama)
+SEMANTIC_RULES: list[tuple[str, str, str | None, str]] = [
+    (r"труба ограждения",
+     r"(поставка и стыковка труб 530|погружение (в |ограждения)|"
+     r"устройству промежуточных опор из труб)", "t",
+     "boru tedarik + cakma, ton bazinda"),
+
+    (r"заполнение труб ограждения",
+     r"(заполнение холостого хода .*(песк|грунт)|обратная засыпка полости песком)", "m3",
+     "boru ici kum/grunt dolgusu"),
+
+    (r"^швеллер",
+     r"(швеллер|узлов крепления|узлов распорной системы|узлы обвязки)", "t",
+     "svellerli dagitim kusagi / baglanti dugumleri"),
+
+    (r"уголок стальной.*забирк",
+     r"крепления забирки", "t",
+     "zabirka kose profili"),
+
+    (r"доска .*забирк",
+     r"(деревянн\w* (элемент|забирк)|забирки t=40)", "m3",
+     "zabirka ahsap elemani"),
+
+    (r"подкос",
+     r"(монтаж труб распорной системы|распорной системы из (стальных )?труб|"
+     r"распорно-распределительной системы из труб)", "t",
+     "celik boru payanda = rasporka boru montaji"),
+
+    (r"грунтовых анкеров ан-",
+     r"грунтовые анкеры аг-", "ea",
+     "adet bazli komple grunt ankraji"),
+
+    (r"бурение лидерных скважин d=",
+     r"(лидерн\w* бурени\w*|бурени\w* лидерных скважин)", None,
+     "lider delgi (birim farkli olabilir, is ayni)"),
+
+    (r"^обратная засыпка песком$",
+     r"(обратная засыпка полости песком|засыпка песком|"
+     r"заполнение холостого хода бурения песком)", "m3",
+     "kum ile geri dolgu"),
+
+    (r"распределительных поясов",
+     r"(распределительн\w* (поя|бал)|распределительного пояса)", "t",
+     "dagitim kusagi"),
+
+    (r"угловая распорка",
+     r"(распорной системы из (стальных )?труб|монтаж труб распорной системы|"
+     r"распорно-распределительной системы из труб)", "t",
+     "kose rasporkasi"),
+]
+
+# Kaynaklarda gerçek karşılığı olmayan kalemler: uydurma fiyat yerine boş bırakılır.
+NO_ANALOG_RULES: list[tuple[str, str]] = [
+    (r"аренда.*(модул|containex)",
+     "аналог не найден: в сметах нет аренды модулей за мес "
+     "(есть только устройство мобильных зданий, компл)"),
+]
+
+
+# ---------------------------------------------------------------- yardımcılar
+def _num(v):
+    if v is None:
+        return None
+    if isinstance(v, (int, float)):
+        return float(v)
+    s = str(v).strip().replace("\xa0", "").replace(" ", "").replace(",", ".")
+    try:
+        return float(s)
+    except ValueError:
+        return None
+
+
+def clone_style(dst, src_cell):
+    dst.font = copy(src_cell.font)
+    dst.fill = copy(src_cell.fill)
+    dst.border = copy(src_cell.border)
+    dst.alignment = copy(src_cell.alignment)
+    dst.number_format = src_cell.number_format
+    dst.protection = copy(src_cell.protection)
+
+
+def _find_header(ws, max_scan=40):
+    """'Наименование работ' başlığının satır ve sütun haritasını döndürür."""
+    for r in range(1, min(ws.max_row, max_scan) + 1):
+        for c in range(1, 20):
+            if str(ws.cell(r, c).value).strip() == "Наименование работ":
+                cols = {}
+                for cc in range(1, 25):
+                    v = ws.cell(r, cc).value
+                    if v is None:
+                        continue
+                    key = str(v).strip().rstrip().lower()
+                    cols.setdefault(key, cc)
+                return r, c, cols
+    return None, None, None
+
+
+def _audit(orig_path: str, new_path: str, allowed_cols: set[int],
+           width_exempt: set[str] | None = None) -> list[str]:
+    """
+    Çıktının orijinalden YALNIZCA allowed_cols sütunlarında farklı olduğunu
+    doğrular. Üç düzeyde bakar:
+      1) ZIP paket yapısı — kaybolan/eklenen parça, izinsiz değişen parça
+      2) Hücre değerleri (formüller dahil)
+      3) Sayfa/sütun/satır düzeyi özellikler ve birleştirilmiş alanlar
+    width_exempt: genişliği değişmesine izin verilen sütun harfleri (ör. {"R"}).
+    Döner: ihlal listesi (boş = temiz).
+    """
+    width_exempt = width_exempt or set()
+    v: list[str] = []
+
+    # 1) paket düzeyi
+    with zipfile.ZipFile(orig_path) as za, zipfile.ZipFile(new_path) as zb:
+        na = {i.filename for i in za.infolist()}
+        nb = {i.filename for i in zb.infolist()}
+        for n in sorted(na - nb):
+            v.append(f"пропала часть пакета: {n}")
+        for n in sorted(nb - na):
+            v.append(f"добавлена часть пакета: {n}")
+        sheet = xlsx_patch._sheet_path(za)
+        # sayfa ve styles dışındaki her parça bayt bayt aynı olmalı
+        for n in sorted(na & nb):
+            if n in (sheet, "xl/styles.xml"):
+                continue
+            if za.read(n) != zb.read(n):
+                v.append(f"изменена часть пакета: {n}")
+        # styles.xml yalnızca EKLEME içerebilir (mevcut girdiler korunmalı)
+        sa = za.read("xl/styles.xml").decode("utf-8") if "xl/styles.xml" in na else ""
+        sb = zb.read("xl/styles.xml").decode("utf-8") if "xl/styles.xml" in nb else ""
+        if sa != sb:
+            for tag in ("cellXfs", "fills"):
+                ma = re.search(rf"<{tag}[^>]*>(.*?)</{tag}>", sa, re.S)
+                mb = re.search(rf"<{tag}[^>]*>(.*?)</{tag}>", sb, re.S)
+                if ma and mb and not mb.group(1).startswith(ma.group(1)):
+                    v.append(f"styles.xml: {tag} изменён, а не дополнен")
+        # sayfa XML'inde yazdırma/koruma blokları korunmalı
+        xa = za.read(sheet).decode("utf-8")
+        xb = zb.read(sheet).decode("utf-8")
+        tags = ["headerFooter", "pageSetup", "pageMargins", "printOptions",
+                "sheetProtection", "dataValidation", "conditionalFormatting",
+                "autoFilter", "hyperlink", "sheetView", "mergeCells",
+                "legacyDrawing", "drawing", "extLst", "rowBreaks", "colBreaks"]
+        if not width_exempt:
+            # R'nin genişliği ayarlanınca <col> aralığı bölünür; bu beklenen.
+            tags.append("cols")
+        for tag in tags:
+            if xa.count("<" + tag) != xb.count("<" + tag):
+                v.append(f"лист: блок <{tag}> изменён")
+
+    # 2) hücre değerleri + 3) sayfa özellikleri
+    a = openpyxl.load_workbook(orig_path).worksheets[0]
+    b = openpyxl.load_workbook(new_path).worksheets[0]
+    for r in range(1, max(a.max_row, b.max_row) + 1):
+        for c in range(1, max(a.max_column, b.max_column) + 1):
+            if c in allowed_cols:
+                continue
+            if a.cell(r, c).value != b.cell(r, c).value:
+                v.append(f"{get_column_letter(c)}{r}")
+                if len(v) >= 60:
+                    return v
+    if sorted(map(str, a.merged_cells.ranges)) != sorted(map(str, b.merged_cells.ranges)):
+        v.append("объединённые ячейки изменены")
+    wa = {k: (d.width, d.hidden) for k, d in a.column_dimensions.items()
+          if k not in width_exempt}
+    wb_ = {k: (d.width, d.hidden) for k, d in b.column_dimensions.items()
+           if k not in width_exempt}
+    if wa != wb_:
+        bad_w = sorted(k for k in set(wa) | set(wb_) if wa.get(k) != wb_.get(k))
+        v.append(f"ширина столбцов изменена: {bad_w}")
+    if {k: (d.height, d.hidden) for k, d in a.row_dimensions.items()} != \
+       {k: (d.height, d.hidden) for k, d in b.row_dimensions.items()}:
+        v.append("высота строк изменена")
+    return v
+
+
+def _sub_labels(ws, sub_row, span=45):
+    """Alt başlık satırındaki etiket -> [sütun...] haritası."""
+    out: dict[str, list[int]] = {}
+    for c in range(1, span):
+        v = ws.cell(sub_row, c).value
+        if v is None:
+            continue
+        out.setdefault(str(v).strip(), []).append(c)
+    return out
+
+
+# ============================================================ 1) KAYNAK OKUMA
+def extract_sources(src_dir: str) -> tuple[list[dict], list[dict]]:
+    """
+    Klasördeki tüm .xlsx tekliflerden kalem/birim fiyat çıkarır.
+    Döner: (kayitlar, dosya_raporu)
+    """
+    records: list[dict] = []
+    report: list[dict] = []
+
+    files = sorted(glob.glob(os.path.join(src_dir, "*.xlsx")))
+    for f in files:
+        base = os.path.basename(f)
+        if base.startswith("~$"):          # Excel kilit dosyası
+            continue
+        try:
+            wb = openpyxl.load_workbook(f, data_only=True)
+        except Exception as e:
+            report.append({"file": base, "items": 0, "note": f"okunamadi: {e}"})
+            continue
+
+        ws = wb.worksheets[0]
+        hdr, name_col, cols = _find_header(ws)
+        if not hdr:
+            report.append({"file": base, "items": 0, "note": "baslik bulunamadi"})
+            continue
+
+        sub = hdr + 1
+        labels = _sub_labels(ws, sub)
+
+        def first(label):
+            v = labels.get(label)
+            return v[0] if v else None
+
+        c_mat = first("Материалы")
+        c_smr = first("СМР")
+        c_kos = first("Косвенные расходы")
+        c_tot = first("Всего")
+        if not any((c_mat, c_smr, c_kos)):
+            report.append({"file": base, "items": 0, "note": "fiyat sutunlari bulunamadi"})
+            continue
+
+        c_unit = cols.get("ед. изм") or cols.get("ед.изм") or cols.get("ед. изм.") or 7
+        c_qty = cols.get("общее кол-во") or 8
+        c_sec = cols.get("№ раздела") or 2
+
+        # yüklenici adı
+        contractor = None
+        for r in range(1, hdr):
+            for c in range(1, 15):
+                if str(ws.cell(r, c).value).strip() == "Наименование контрагента":
+                    for cc in range(c + 1, c + 10):
+                        if ws.cell(r, cc).value:
+                            contractor = str(ws.cell(r, cc).value).strip()
+                            break
+            if contractor:
+                break
+        if not contractor:
+            m = re.search(r"Оферта_(.+?)_\d+-", base)
+            contractor = m.group(1) if m else os.path.splitext(base)[0]
+
+        m = re.search(r"_(\d+)-ТУ", base)
+        tender = (m.group(1) + "-ТУ") if m else os.path.splitext(base)[0]
+
+        n = 0
+        for r in range(sub + 1, ws.max_row + 1):
+            a = ws.cell(r, 1).value
+            if a is not None and str(a).strip().startswith("ИТОГО"):
+                break
+
+            name = ws.cell(r, name_col).value
+            if name is None or str(name).strip() == "":
+                continue
+            # bölüm/alt-bölüm başlığı (toplam satırı) -> kalem değil
+            if ws.cell(r, c_sec).value not in (None, ""):
+                continue
+
+            mat = _num(ws.cell(r, c_mat).value) if c_mat else None
+            smr = _num(ws.cell(r, c_smr).value) if c_smr else None
+            kos = _num(ws.cell(r, c_kos).value) if c_kos else None
+            if all(x is None for x in (mat, smr, kos)):
+                continue
+
+            tot = _num(ws.cell(r, c_tot).value) if c_tot else None
+            records.append({
+                "file": base, "tender": tender, "contractor": contractor, "row": r,
+                "name": str(name).strip(),
+                "unit": str(ws.cell(r, c_unit).value or "").strip(),
+                "qty": _num(ws.cell(r, c_qty).value),
+                "mat": mat or 0.0, "smr": smr or 0.0, "kos": kos or 0.0,
+                "tot": tot if tot is not None else (mat or 0) + (smr or 0) + (kos or 0),
+            })
+            n += 1
+
+        report.append({"file": base, "items": n, "contractor": contractor,
+                       "tender": tender, "note": "ok"})
+
+    return records, report
+
+
+# ======================================================== 2) HEDEF TABLO DOLDUR
+def fill_target(target_path: str, sources: list[dict], out_path: str,
+                min_sim: float = MIN_SIM_DEFAULT,
+                max_use: int = MAX_USE_DEFAULT) -> dict:
+    """
+    Hedef tabloyu doldurur ve out_path'e kaydeder.
+    YALNIZCA Материалы/СМР/Косвенные расходы hücrelerine yazar; dosyadaki
+    diğer hiçbir hücreye, formüle, başlığa veya biçime dokunmaz.
+    """
+    src = [s for s in sources if s.get("tot")]
+    if not src:
+        raise ValueError("Kaynak smetalarda fiyatlı kalem bulunamadi.")
+
+    wb = openpyxl.load_workbook(target_path)
+    ws = wb.worksheets[0]
+    wsv = openpyxl.load_workbook(target_path, data_only=True).worksheets[0]
+
+    hdr, name_col, cols = _find_header(ws)
+    if not hdr:
+        raise ValueError("Hedef tabloda 'Наименование работ' basligi bulunamadi.")
+
+    sub = hdr + 1
+    labels = _sub_labels(ws, sub)
+
+    # "Расчетная стоимость" bloğu = ilk Материалы/СМР/Косвенные/Всего grubu
+    def nth(label, i=0):
+        v = labels.get(label, [])
+        return v[i] if len(v) > i else None
+
+    c_mat, c_smr, c_kos, c_tot = (nth("Материалы"), nth("СМР"),
+                                  nth("Косвенные расходы"), nth("Всего"))
+    if not all((c_mat, c_smr, c_kos)):
+        raise ValueError("Hedef tabloda Материалы/СМР/Косвенные sutunlari bulunamadi.")
+
+    # referans sütunu: "Стоимость всего" bloğunun Всего'sundan sonraki ilk sütun.
+    # Biçimi bu Всего sütunundan (Q) kopyalanır.
+    tot2 = nth("Всего", 1)
+    c_style_src = tot2 or c_tot or c_kos      # biçim kaynağı = Q
+    c_ref = c_style_src + 1
+
+    c_unit = cols.get("ед. изм") or cols.get("ед.изм") or 7
+    c_qty = cols.get("общее кол-во") or 8
+    c_sec = cols.get("№ раздела") or 2
+
+    # --- teklif bloklarını bul: üst başlıkta "Цена за ед" yazan her blok bir
+    # birim-fiyat grubudur. İlki = hesaplanan maliyet (bizim yazdığımız),
+    # sonrakiler = katılımcı teklifleri. Her bloğun "Всего" alt sütununu alırız.
+    price_blocks = []
+    for c in range(1, ws.max_column + 1):
+        v = ws.cell(hdr, c).value
+        if v and "цена за ед" in str(v).strip().lower():
+            price_blocks.append(c)
+    all_tot_cols = labels.get("Всего", [])
+    offer_cols = []
+    for b in price_blocks[1:]:                    # ilk blok bizim hesabımız
+        nxt = [t for t in all_tot_cols if t >= b]
+        if nxt:
+            offer_cols.append(min(nxt))
+
+    # --- hedef kalemler.
+    # body_end = "ИТОГО" satırından hemen önceki satır: tablo gövdesinin sonu.
+    # Referans sütununun biçimi bu gövde boyunca uygulanır (lot/bölüm satırları
+    # dahil), böylece sütun Всего sütunuyla aynı görünür.
+    targets = []
+    body_end = sub
+    for r in range(sub + 1, ws.max_row + 1):
+        a = ws.cell(r, 1).value
+        if a is not None and str(a).strip().startswith("ИТОГО"):
+            break
+        body_end = r
+        nm = ws.cell(r, name_col).value
+        if not nm:
+            continue
+        if ws.cell(r, c_sec).value not in (None, ""):
+            continue
+        if ws.cell(r, c_qty).value is None:
+            continue
+        targets.append((r, str(nm).strip(), str(ws.cell(r, c_unit).value or "").strip()))
+
+    if not targets:
+        raise ValueError("Hedef tabloda doldurulacak kalem bulunamadi.")
+
+    # --- karşılıklı en iyi eşleşme tabanı:
+    # her kaynak reçete, en çok benzediği hedefe aittir. Böylece örneğin
+    # "Ручная разработка" (el ile kazı) reçeteleri mekanize kazı satırının
+    # ortalamasına karışmaz.
+    best_for_src = {}
+    for si, s in enumerate(src):
+        best_for_src[si] = max(sim(nm, s["name"]) for _, nm, _ in targets)
+
+    sem = [(re.compile(t, re.I), re.compile(p, re.I), u, d)
+           for t, p, u, d in SEMANTIC_RULES]
+    noan = [(re.compile(t, re.I), msg) for t, msg in NO_ANALOG_RULES]
+
+    rows_out, unmatched = [], []
+    # {(satir, sutun_no): deger} — dosyaya yazılacak TEK şey budur
+    pending: dict[tuple[int, int], float] = {}
+    # {(satir, c_ref): metin} — R sütununa yazılacak kaynak referansları
+    ref_text: dict[int, str] = {}
+
+    # R başlıkları: Q ile aynı iki satırlık başlık yapısı
+    ref_text[hdr] = "Источник расценки"
+    ref_text[sub] = "Смета / контрагент"
+
+    for r, name, unit in targets:
+        tu = ubase(unit)
+        qty = ws.cell(r, c_qty).value
+        no_col = ws.cell(r, 1).value
+
+        # --- karşılığı olmayan kalem: boş bırak + gerekçe
+        hit = next((msg for rx, msg in noan if rx.search(name)), None)
+        if hit:
+            # J/K/L boş kalır (sarı işaretlenir), gerekçe R sütununa yazılır
+            ref_text[r] = hit
+            unmatched.append({"row": r, "name": name, "unit": unit, "reason": hit})
+            rows_out.append({"row": r, "no": no_col, "name": name, "unit": unit,
+                             "qty": qty, "mat": None, "smr": None, "kos": None,
+                             "ref": hit, "mode": "нет аналога", "used": 0})
+            continue
+
+        # --- adayları seç
+        picked, mode = [], ""
+        rule = next(((p, u) for t, p, u, _ in sem if t.search(name)), None)
+        if rule:
+            pat, need = rule
+            picked = [s for s in src
+                      if pat.search(s["name"]) and (need is None or ubase(s["unit"]) == need)]
+            mode = "смысловое соответствие"
+
+        if not picked:
+            scored = [(sim(name, s["name"]), si, s) for si, s in enumerate(src)]
+            own = [(sc, s) for sc, si, s in scored if sc >= best_for_src[si] - EPS]
+
+            picked = [s for sc, s in own if sc >= min_sim and ubase(s["unit"]) == tu]
+            mode = f"≥{int(min_sim * 100)}% + ед.изм."
+            if not picked:
+                picked = [s for sc, s in own if sc >= min_sim]
+                mode = f"≥{int(min_sim * 100)}%"
+            if not picked:
+                picked = [s for sc, si, s in scored
+                          if sc >= min_sim and ubase(s["unit"]) == tu]
+                mode = f"≥{int(min_sim * 100)}% + ед.изм."
+            if not picked:
+                picked = [s for sc, si, s in scored if sc >= min_sim]
+                mode = f"≥{int(min_sim * 100)}%"
+            if not picked:
+                near = sorted([(sc, s) for sc, si, s in scored if sc >= NEAR_FALLBACK],
+                              key=lambda x: -x[0])[:3]
+                picked = [s for _, s in near]
+                mode = f"ближайшие аналоги (<{int(min_sim * 100)}%)"
+
+        if not picked:
+            msg = "нет аналога в подписанных сметах"
+            ref_text[r] = msg
+            unmatched.append({"row": r, "name": name, "unit": unit, "reason": msg})
+            rows_out.append({"row": r, "no": no_col, "name": name, "unit": unit,
+                             "qty": qty, "mat": None, "smr": None, "kos": None,
+                             "ref": msg, "mode": mode, "used": 0})
+            continue
+
+        used = picked[:max_use]
+        mat = round(mean([s["mat"] for s in used]), 2)
+        smr = round(mean([s["smr"] for s in used]), 2)
+        kos = round(mean([s["kos"] for s in used]), 2)
+
+        # yazma isteği kuyruğa alınır; dosyaya cerrahi yazıcı ile işlenir
+        pending[(r, c_mat)] = mat
+        pending[(r, c_smr)] = smr
+        pending[(r, c_kos)] = kos
+
+        ref = "; ".join(sorted({f"{s['tender']} {s['contractor']}" for s in used}))
+        # R sütunu: kaç reçetenin ortalaması + hangi smetalardan alındığı
+        ref_text[r] = f"ср. по {len(used)} расц.: {ref}"
+        rows_out.append({"row": r, "no": no_col, "name": name, "unit": unit,
+                         "qty": qty, "mat": mat, "smr": smr, "kos": kos,
+                         "ref": ref, "mode": mode, "used": len(used),
+                         "sources": [{"tender": s["tender"], "contractor": s["contractor"],
+                                      "name": s["name"], "unit": s["unit"],
+                                      "mat": s["mat"], "smr": s["smr"], "kos": s["kos"]}
+                                     for s in used]})
+
+    # --- güvenlik taraması: doldurulamayan her birim fiyat hücresi SARI.
+    # Sarı, yalnızca J/K/L hücrelerinin kendi biçimine uygulanır.
+    yellow_cells, yellow_keys = [], set()
+    for r, _nm, _un in targets:
+        for c in (c_mat, c_smr, c_kos):
+            if not isinstance(pending.get((r, c)), (int, float)):
+                yellow_keys.add((r, get_column_letter(c)))
+                yellow_cells.append(f"{get_column_letter(c)}{r}")
+
+    # --- formül bütünlüğü kontrolü (yazmadığımız sütunlar formül kalmalı)
+    formula_cols = [c for c in [c_tot, nth("Материалы", 1), nth("СМР", 1),
+                                nth("Косвенные расходы", 1), tot2] if c]
+    broken = []
+    for r, _nm, _un in targets:
+        for c in formula_cols:
+            v = ws.cell(r, c).value
+            if v is not None and not (isinstance(v, str) and v.startswith("=")):
+                broken.append(f"{get_column_letter(c)}{r}")
+
+    # --- YAZMA: openpyxl ile DEĞİL. openpyxl kaydederken tüm paketi yeniden
+    # üretir (sharedStrings kaybı, theme eklenmesi, <headerFooter> düşmesi).
+    # xlsx_patch dosyanın her baytını korur, yalnızca hedef hücreleri değiştirir.
+    os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
+    ref_col = get_column_letter(c_ref)
+    style_col = get_column_letter(c_style_src)
+
+    values = {(r, get_column_letter(c)): v for (r, c), v in pending.items()}
+    for key in yellow_keys:
+        values.setdefault(key, None)
+    for r, txt in ref_text.items():
+        values[(r, ref_col)] = txt
+
+    # R'nin görünümü: TABLO GÖVDESİ boyunca her satırda Q hücresinin biçim
+    # indeksi aynen kullanılır — yalnızca yazı yazdığımız satırlarda değil.
+    # Aksi halde lot/bölüm satırlarında (Q'da turuncu) R beyaz kalır ve
+    # sütun "Q gibi" görünmez. Değer yazılmayan satırlarda hücre içeriği
+    # korunur, sadece biçim değişir.
+    style_rows = sorted(set(range(hdr, body_end + 1)) | set(ref_text))
+    q_styles = xlsx_patch.read_cell_styles(
+        target_path, [(r, style_col) for r in style_rows])
+    ref_styles = {(r, ref_col): s for (r, _c), s in q_styles.items() if s is not None}
+    for r in style_rows:                      # biçim uygulanacak her satır yazıma girsin
+        values.setdefault((r, ref_col), None)
+
+    # Q sütununun genişliğini R'ye uygula. Genişlik <cols>'tan okunur:
+    # openpyxl, aralık tanımına dahil sütunlar için gerçek değeri vermez.
+    q_width = xlsx_patch.read_col_width(target_path, style_col)
+    col_widths = {ref_col: q_width} if q_width else {}
+
+    patch_info = xlsx_patch.patch_cells(target_path, out_path, values,
+                                        yellow_keys, ref_styles, col_widths)
+
+    # --- KURAL DENETIMI: J/K/L ve R dışında hiçbir hücre değişmemiş olmalı.
+    violations = _audit(target_path, out_path, {c_mat, c_smr, c_kos, c_ref},
+                        width_exempt={ref_col})
+
+    # --- kontrol: hesap vs mevcut teklifler (varsa)
+    flags = []
+    for row in rows_out:
+        if row["mat"] is None:
+            continue
+        calc = row["mat"] + row["smr"] + row["kos"]
+        offers = []
+        for oc in offer_cols:
+            v = wsv.cell(row["row"], oc).value
+            offers.append(v if isinstance(v, (int, float)) else None)
+        row["offers"] = offers
+        devs = [((calc / o - 1) * 100 if o else None) for o in offers]
+        row["devs"] = devs
+        comparable = [d for d in devs if d is not None]
+        if comparable and all(abs(d) > 60 for d in comparable):
+            flags.append({"row": row["row"], "name": row["name"], "calc": calc,
+                          "offers": offers, "devs": devs})
+
+    # Toplamlar: miktar hücresi formül olabilir (ör. "=140000"), bu yüzden
+    # hesaplanmış değeri (data_only kopya) kullanıp gerekirse formülü çözeriz.
+    def qty_num(r):
+        v = wsv.cell(r, c_qty).value
+        n = _num(v)
+        if n is not None:
+            return n
+        raw = ws.cell(r, c_qty).value          # "=140000" gibi sabit formül
+        if isinstance(raw, str) and raw.startswith("="):
+            return _num(raw[1:]) or 0.0
+        return 0.0
+
+    totals = {"mat": 0.0, "smr": 0.0, "kos": 0.0}
+    for row in rows_out:
+        if row["mat"] is None:
+            continue
+        q = qty_num(row["row"])
+        row["qty"] = q                          # raporda formül yerine sayı görünsün
+        totals["mat"] += row["mat"] * q
+        totals["smr"] += row["smr"] * q
+        totals["kos"] += row["kos"] * q
+    totals = {k: round(v, 2) for k, v in totals.items()}
+    totals["all"] = round(totals["mat"] + totals["smr"] + totals["kos"], 2)
+    for row in rows_out:                        # doldurulamayanlarin da miktari
+        if row["mat"] is None:
+            row["qty"] = qty_num(row["row"])
+
+    from collections import Counter
+    return {
+        "out_path": out_path,
+        "rows": rows_out,
+        "unmatched": unmatched,
+        "yellow_cells": yellow_cells,
+        "broken_formulas": broken,
+        "violations": violations,
+        "flags": flags,
+        "totals": totals,
+        "target_cols": {
+            "mat": get_column_letter(c_mat), "smr": get_column_letter(c_smr),
+            "kos": get_column_letter(c_kos),
+            "tot": get_column_letter(c_tot) if c_tot else None,
+            "ref": ref_col,
+            "offers": [get_column_letter(c) for c in offer_cols],
+        },
+        "stats": {
+            "targets": len(targets),
+            "filled": sum(1 for r in rows_out if r["mat"] is not None),
+            "unmatched": len(unmatched),
+            "yellow": len(yellow_cells),
+            "sources_used": len(src),
+            "violations": len(violations),
+            "methods": dict(Counter(r["mode"] for r in rows_out)),
+        },
+    }
+
+
+# ============================================================== 3) MD RAPORU
+def write_report(result: dict, sources: list[dict], path: str) -> str:
+    def f(x):
+        return "—" if x is None else f"{x:,.2f}".replace(",", " ")
+
+    src_files = len({s["file"] for s in sources if s.get("tot")})
+    tc = result["target_cols"]
+
+    L = []
+    L.append("# Расчетная стоимость — заполнено по подписанным контрактным сметам\n")
+    L.append(f"Источников: **{src_files}** смет, **{result['stats']['sources_used']}** расценок. "
+             f"Заполнено **{result['stats']['filled']}/{result['stats']['targets']}** позиций.\n")
+    L.append(f"Изменены только столбцы: **{tc['mat']} Материалы · {tc['smr']} СМР · "
+             f"{tc['kos']} Косвенные расходы · {tc['ref']} Источник расценки**. "
+             f"Ни одна другая ячейка, формула, строка или столбец файла не затронуты. "
+             f"Оформление столбца {tc['ref']} скопировано со столбца "
+             f"{tc['tot'] or tc['kos']} (шрифт, заливка, границы, выравнивание, ширина).\n")
+
+    L.append("\n| Стр. | № | Наименование работ | Ед. | Кол-во | Материалы | СМР | Косв. | Всего | Метод | Источник |")
+    L.append("|---:|---:|---|:--:|---:|---:|---:|---:|---:|---|---|")
+    for r in result["rows"]:
+        tot = None if r["mat"] is None else r["mat"] + r["smr"] + r["kos"]
+        nm = r["name"] if len(r["name"]) <= 90 else r["name"][:87] + "…"
+        L.append(f"| {r['row']} | {r['no']} | {nm} | {r['unit']} | {r['qty']} | "
+                 f"{f(r['mat'])} | {f(r['smr'])} | {f(r['kos'])} | {f(tot)} | "
+                 f"{r['mode']} | {r['ref']} |")
+
+    t = result["totals"]
+    L.append(f"\n**Итого (цена × кол-во):** Материалы {f(t['mat'])} · СМР {f(t['smr'])} · "
+             f"Косвенные {f(t['kos'])} · **Всего {f(t['all'])}**\n")
+
+    if result["unmatched"]:
+        L.append("\n## Без аналога (оставлено пустым, выделено жёлтым)\n")
+        for u in result["unmatched"]:
+            L.append(f"- стр.{u['row']} ({u['unit']}): {u['name']}  \n  → {u['reason']}")
+
+    L.append(f"\n**Жёлтой заливкой отмечено незаполненных ячеек: {len(result['yellow_cells'])}**"
+             + (f" — {', '.join(result['yellow_cells'])}" if result["yellow_cells"] else ""))
+    L.append(f"\n**Нарушенных формул: {len(result['broken_formulas'])}**"
+             + (f" — {', '.join(result['broken_formulas'])}" if result["broken_formulas"] else " ✓"))
+    vio = result.get("violations", [])
+    L.append(f"\n**Изменений вне {tc['mat']}/{tc['smr']}/{tc['kos']}/{tc['ref']}: {len(vio)}**"
+             + (f" — {', '.join(vio)}" if vio else " ✓ (файл в остальном идентичен исходному)"))
+
+    if result["flags"]:
+        L.append("\n## Требуют внимания (отклонение >±60% от всех предложений)\n")
+        for fl in result["flags"]:
+            dv = ", ".join("—" if d is None else f"{d:+.0f}%" for d in fl["devs"])
+            L.append(f"- **стр.{fl['row']}** {fl['name'][:80]} — расчет {f(fl['calc'])}; откл.: {dv}")
+
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    text = "\n".join(L) + "\n"
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(text)
+    return text
+
+
+# ============================================================== 4) TEK ADIM
+def run(target_path: str, src_dir: str, out_path: str, report_path: str,
+        min_sim: float = MIN_SIM_DEFAULT, max_use: int = MAX_USE_DEFAULT) -> dict:
+    """Uçtan uca: kaynakları oku -> eşleştir -> doldur -> rapor yaz."""
+    sources, src_report = extract_sources(src_dir)
+    if not sources:
+        raise ValueError(f"'{src_dir}' klasorunde fiyatli kalem iceren .xlsx bulunamadi.")
+    result = fill_target(target_path, sources, out_path, min_sim, max_use)
+    result["report_md"] = write_report(result, sources, report_path)
+    result["report_path"] = report_path
+    result["source_report"] = src_report
+    return result

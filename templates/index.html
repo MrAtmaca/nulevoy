@@ -1,0 +1,109 @@
+{% extends "base.html" %}
+{% block body %}
+
+<div class="card">
+  <h1>Заполнить «Расчётную стоимость»</h1>
+  <p class="lead">
+    Инструмент сопоставляет позиции сводной таблицы с расценками из подписанных
+    контрактных смет и подставляет <b>среднюю цену</b> в столбцы
+    <code>Материалы</code>, <code>СМР</code>, <code>Косвенные расходы</code>.
+    Формулы «Всего» и «Стоимость всего» не изменяются. Незаполненные ячейки
+    выделяются <span class="ymark">жёлтым</span>, источник каждой расценки
+    пишется в отдельный столбец.
+  </p>
+
+  <div class="tabs">
+    <button class="tab active" data-tab="paths" type="button">Указать пути на диске</button>
+    <button class="tab" data-tab="upload" type="button">Загрузить файлы</button>
+  </div>
+
+  <!-- ============================ РЕЖИМ: пути ============================ -->
+  <form class="pane active" id="pane-paths" method="post" action="{{ url_for('process') }}">
+    <input type="hidden" name="mode" value="paths">
+
+    <label>Сводная таблица предложений (.xlsx)
+      <input type="text" name="target_path" spellcheck="false"
+             value="{{ default_target }}"
+             placeholder="C:\Users\...\902-ТУ. Сводная таблица предложений.xlsx" required>
+      <small>Оригинал не изменяется — работа идёт на копии.</small>
+    </label>
+
+    <label>Папка с подписанными сметами
+      <input type="text" name="src_dir" spellcheck="false"
+             value="{{ default_srcdir }}"
+             placeholder="C:\Users\...\Teklifler" required>
+      <small>Читаются все <code>.xlsx</code> в папке.</small>
+    </label>
+
+    {% include "_params.html" %}
+    <button class="go" type="submit">Заполнить таблицу</button>
+  </form>
+
+  <!-- ============================ РЕЖИМ: загрузка ======================== -->
+  <form class="pane" id="pane-upload" method="post" action="{{ url_for('process') }}"
+        enctype="multipart/form-data">
+    <input type="hidden" name="mode" value="upload">
+
+    <label>Сводная таблица предложений
+      <input type="file" name="target_file" accept=".xlsx,.xlsm" required>
+    </label>
+
+    <label>Подписанные сметы (можно выбрать несколько)
+      <input type="file" name="src_files" accept=".xlsx,.xlsm" multiple required>
+      <small>Ctrl+A в диалоге выбора — выделить все. Лимит {{ max_mb }} МБ.</small>
+    </label>
+
+    {% include "_params.html" %}
+    <button class="go" type="submit">Заполнить таблицу</button>
+  </form>
+</div>
+
+{% if last %}
+<div class="card muted">
+  <h3>Последний расчёт — {{ last.when }}</h3>
+  <p>
+    Заполнено {{ last.stats.filled }}/{{ last.stats.targets }} позиций ·
+    жёлтых ячеек {{ last.stats.yellow }} ·
+    итого <b>{{ last.totals.all|money }} ₽</b>
+  </p>
+  <a class="btn" href="{{ url_for('result') }}">Открыть результат</a>
+</div>
+{% endif %}
+
+<div class="card note">
+  <h3>Как это работает</h3>
+  <ol>
+    <li>Из каждой сметы читаются позиции: наименование, ед. изм., цены
+        «Материалы / СМР / Косвенные».</li>
+    <li>Наименования сопоставляются по схожести (порог настраивается).
+        Применяется <b>взаимно-лучшее соответствие</b>: расценка попадает
+        только в ту позицию, на которую похожа больше всего — поэтому,
+        например, «ручная разработка грунта» не смешивается с механизированной.</li>
+    <li>Для позиций со специфичной формулировкой (подкосы, забирка, анкеры,
+        швеллер и др.) действуют смысловые правила соответствия.</li>
+    <li>Если аналога нет — цена <b>не выдумывается</b>: ячейки остаются пустыми
+        и красятся жёлтым, а в столбце источника пишется причина.</li>
+  </ol>
+</div>
+
+{% endblock %}
+
+{% block scripts %}
+<script>
+document.querySelectorAll('.tab').forEach(function (t) {
+  t.addEventListener('click', function () {
+    document.querySelectorAll('.tab').forEach(function (x) { x.classList.remove('active'); });
+    document.querySelectorAll('.pane').forEach(function (x) { x.classList.remove('active'); });
+    t.classList.add('active');
+    document.getElementById('pane-' + t.dataset.tab).classList.add('active');
+  });
+});
+// gönderim sırasında buton kilidi + ilerleme metni
+document.querySelectorAll('form').forEach(function (f) {
+  f.addEventListener('submit', function () {
+    var b = f.querySelector('button.go');
+    if (b) { b.disabled = true; b.textContent = 'Обработка… это может занять до минуты'; }
+  });
+});
+</script>
+{% endblock %}

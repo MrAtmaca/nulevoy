@@ -1,0 +1,130 @@
+/* Yerel arayuz — harici font/CDN yok, sistem fontlari kullanilir */
+:root{
+  --bg:#f4f6f8; --card:#fff; --ink:#1a2027; --dim:#5b6873; --line:#e2e7ec;
+  --accent:#1f6feb; --accent-d:#1858c4; --ok:#1a7f4b; --warn:#a86200;
+  --bad:#b3261e; --yellow:#ffe94d;
+}
+*{box-sizing:border-box}
+body{
+  margin:0; background:var(--bg); color:var(--ink);
+  font:15px/1.55 "Segoe UI",system-ui,-apple-system,Roboto,Arial,sans-serif;
+}
+.wrap{max-width:1220px;margin:0 auto;padding:0 20px}
+
+/* ---- header ---- */
+.top{background:#fff;border-bottom:1px solid var(--line);margin-bottom:22px}
+.top .wrap{display:flex;align-items:center;justify-content:space-between;
+  gap:16px;padding-top:12px;padding-bottom:12px;flex-wrap:wrap}
+.brand{display:flex;align-items:center;gap:14px;text-decoration:none;color:inherit}
+.brand .logo{height:26px;width:auto;display:block;flex:none}
+.brand-txt{padding-left:14px;border-left:1px solid var(--line)}
+.brand b{display:block;font-size:16px}
+.brand small{color:var(--dim);font-size:12.5px}
+@media(max-width:520px){
+  .brand{gap:10px}
+  .brand .logo{height:21px}
+  .brand-txt{padding-left:10px}
+}
+.badge.local{background:#e8f5ec;color:var(--ok);border:1px solid #bfe3cc;
+  padding:5px 11px;border-radius:999px;font-size:12.5px;font-weight:600;white-space:nowrap}
+
+/* ---- cards ---- */
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;
+  padding:22px 24px;margin-bottom:18px}
+.card.muted{background:#fafbfc}
+.card.note{background:#f7f9fb}
+h1{margin:0 0 8px;font-size:23px}
+h3{margin:0 0 10px;font-size:16px}
+h3 small{color:var(--dim);font-weight:400}
+.lead{color:var(--dim);margin:0 0 18px}
+.hint{color:var(--dim);font-size:13px;margin:10px 0 0}
+code{background:#eef1f4;padding:1px 5px;border-radius:4px;font-size:13px}
+.ymark{background:var(--yellow);padding:0 5px;border-radius:3px;font-weight:600}
+
+/* ---- tabs ---- */
+.tabs{display:flex;gap:6px;border-bottom:1px solid var(--line);margin-bottom:18px}
+.tab{background:none;border:0;border-bottom:2px solid transparent;padding:9px 14px;
+  cursor:pointer;font:inherit;color:var(--dim);border-radius:6px 6px 0 0}
+.tab:hover{background:#f4f6f8}
+.tab.active{color:var(--accent);border-bottom-color:var(--accent);font-weight:600}
+.pane{display:none}
+.pane.active{display:block}
+
+/* ---- form ---- */
+label{display:block;margin-bottom:16px;font-weight:600;font-size:14px}
+label small{display:block;font-weight:400;color:var(--dim);font-size:12.5px;margin-top:4px}
+input[type=text],input[type=number],input[type=file],input[type=search]{
+  width:100%;margin-top:6px;padding:9px 11px;border:1px solid #cfd6dd;border-radius:8px;
+  font:inherit;background:#fff}
+input[type=text]{font-family:Consolas,"Courier New",monospace;font-size:13px}
+input:focus{outline:2px solid #bcd4fb;border-color:var(--accent)}
+.params{display:grid;grid-template-columns:1fr 240px;gap:18px;
+  background:#f7f9fb;border:1px solid var(--line);border-radius:9px;padding:16px;margin-bottom:18px}
+.params .row{display:flex;align-items:center;gap:10px;margin-top:6px}
+.params input[type=range]{flex:1}
+.params output{min-width:44px;font-weight:700;color:var(--accent)}
+@media(max-width:720px){.params{grid-template-columns:1fr}}
+
+button.go{background:var(--accent);color:#fff;border:0;border-radius:9px;
+  padding:12px 22px;font:600 15px inherit;cursor:pointer}
+button.go:hover{background:var(--accent-d)}
+button.go:disabled{background:#9db8e0;cursor:progress}
+
+/* ---- buttons ---- */
+.dl{display:flex;gap:10px;flex-wrap:wrap;margin:16px 0 22px}
+.btn{display:inline-block;padding:10px 16px;border-radius:9px;text-decoration:none;
+  border:1px solid #cfd6dd;color:var(--ink);background:#fff;font-weight:600;font-size:14px}
+.btn:hover{background:#f4f6f8}
+.btn.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+.btn.primary:hover{background:var(--accent-d)}
+.btn.ghost{border-style:dashed;color:var(--dim)}
+
+/* ---- kpis ---- */
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin-bottom:18px}
+.kpi{background:#f7f9fb;border:1px solid var(--line);border-radius:10px;padding:14px 16px}
+.kpi b{display:block;font-size:26px;line-height:1.1}
+.kpi b span{font-size:15px;color:var(--dim);font-weight:400}
+.kpi small{color:var(--dim);font-size:12.5px}
+.kpi.ok b{color:var(--ok)} .kpi.warn b{color:var(--warn)} .kpi.bad b{color:var(--bad)}
+
+/* ---- totals ---- */
+table.totals{width:100%;border-collapse:collapse;margin-top:6px}
+table.totals th,table.totals td{border:1px solid var(--line);padding:10px 12px;
+  text-align:right;font-variant-numeric:tabular-nums}
+table.totals th{background:#f7f9fb;font-size:13px;color:var(--dim);font-weight:600}
+table.totals td{font-size:15px}
+.grand{background:#eef4ff;font-weight:700;color:var(--accent)}
+
+/* ---- grid ---- */
+.scroll{max-height:620px;overflow:auto;border:1px solid var(--line);border-radius:9px}
+table.grid{width:100%;border-collapse:collapse;font-size:13px}
+table.grid.small{font-size:12.5px}
+table.grid th{position:sticky;top:0;background:#f2f5f8;text-align:left;padding:9px 10px;
+  border-bottom:1px solid var(--line);font-size:12px;color:var(--dim);white-space:nowrap;z-index:1}
+table.grid td{padding:7px 10px;border-bottom:1px solid #eef1f4;vertical-align:top}
+table.grid tr:hover td{background:#fafcfe}
+td.num{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+td.b{font-weight:600}
+td.nm{max-width:330px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+td.src{max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+  color:var(--dim);font-size:12px}
+tr.empty td{background:#fffbe6}
+tr.empty:hover td{background:#fff7d1}
+.tag{background:#eef1f4;border-radius:5px;padding:2px 7px;font-size:11.5px;
+  color:var(--dim);white-space:nowrap}
+.filter{max-width:420px;margin-bottom:12px}
+
+/* ---- boxes ---- */
+.warnbox{border-left:4px solid var(--yellow)}
+.warnbox ul{margin:8px 0;padding-left:20px}
+.warnbox li{margin-bottom:8px}
+.warnbox small{color:var(--dim)}
+.errbox{border-left:4px solid var(--bad)}
+.errbox .msg{background:#fdeceb;border:1px solid #f7c9c5;border-radius:8px;
+  padding:12px 14px;white-space:pre-wrap;font-size:14px;color:#7d1b15}
+.errbox .tb{background:#f7f9fb;border:1px solid var(--line);border-radius:8px;
+  padding:10px;font-size:12px;overflow:auto;color:var(--dim)}
+.card.note ol{margin:8px 0 0;padding-left:22px;color:var(--dim);font-size:14px}
+.card.note li{margin-bottom:7px}
+
+.foot{color:var(--dim);font-size:12.5px;padding:8px 20px 26px;text-align:center}

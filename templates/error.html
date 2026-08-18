@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block title %}Ошибка{% endblock %}
+{% block body %}
+<div class="card errbox">
+  <h1>Не удалось выполнить</h1>
+  <pre class="msg">{{ msg }}</pre>
+  {% if tb %}
+  <details>
+    <summary>Технические подробности</summary>
+    <pre class="tb">{{ tb }}</pre>
+  </details>
+  {% endif %}
+  <a class="btn primary" href="{{ url_for('index') }}">← Вернуться</a>
+</div>
+{% endblock %}
