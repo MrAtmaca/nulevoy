@@ -41,6 +41,7 @@ MIN_SIM_DEFAULT = 0.60     # isim benzerliği eşiği
 MAX_USE_DEFAULT = 12       # ortalamaya girecek azami reçete sayısı
 NEAR_FALLBACK = 0.45       # eşik altı "en yakın analog" tabanı
 EPS = 0.02                 # karşılıklı eşleşmede yakın skor toleransı
+NEW_VAT_DEFAULT = 0.22     # hedef tabloya yazılacak yeni KDV (НДС) oranı
 
 YELLOW = PatternFill(fill_type="solid", start_color="FFFFFF00", end_color="FFFFFF00")
 
@@ -151,6 +152,110 @@ def _num(v):
         return float(s)
     except ValueError:
         return None
+
+
+# ------------------------------------------------------------------- КДВ/НДС
+VAT_HDR_RX = re.compile(r"НДС\s*(\d{1,2}(?:[.,]\d+)?)\s*%", re.I)
+
+
+def detect_vat(ws, hdr_row: int) -> tuple[float | None, str]:
+    """
+    Smetada uygulanmış mevcut KDV (НДС) oranını tespit eder.
+
+    İki bağımsız kaynak kullanılır ve karşılaştırılır:
+      1) başlık metni  — «Цена за ед. изм., RUB, ОСН, с учетом НДС 20%»
+      2) ИТОГО blokları — «с учетом НДС» / «без учета НДС» oranı
+
+    Döner: (oran | None, nasıl bulunduğunun açıklaması)
+    """
+    # 1) başlık satırı: "Цена за ед..." veya "Стоимость всего..." hücresi
+    from_hdr = None
+    for r in (hdr_row, hdr_row - 1, hdr_row + 1):
+        if r < 1:
+            continue
+        for c in range(1, 40):
+            v = ws.cell(r, c).value
+            if not isinstance(v, str):
+                continue
+            m = VAT_HDR_RX.search(v)
+            if m and ("цена за ед" in v.lower() or "стоимость всего" in v.lower()):
+                from_hdr = round(float(m.group(1).replace(",", ".")) / 100, 4)
+                break
+        if from_hdr is not None:
+            break
+
+    # 2) ИТОГО с учетом НДС / без учета НДС
+    gross = net = None
+    for r in range(1, ws.max_row + 1):
+        for c in range(1, 8):
+            v = ws.cell(r, c).value
+            if not isinstance(v, str):
+                continue
+            t = v.strip().lower()
+            if not t.startswith("итого"):
+                continue
+            nums = [ws.cell(r, cc).value for cc in range(c + 1, c + 22)]
+            nums = [x for x in nums if isinstance(x, (int, float)) and x]
+            if not nums:
+                continue
+            if "без учет" in t and net is None:
+                net = nums[0]
+            elif "с учет" in t and gross is None:
+                gross = nums[0]
+    from_tot = None
+    if gross and net:
+        from_tot = round(gross / net - 1, 4)
+
+    if from_hdr is not None and from_tot is not None:
+        if abs(from_hdr - from_tot) <= 0.005:
+            return from_hdr, f"заголовок {from_hdr:.0%} = ИТОГО {from_tot:.2%}"
+        return from_hdr, (f"заголовок {from_hdr:.0%}, но ИТОГО даёт {from_tot:.2%} "
+                          f"— взят заголовок, требуется проверка")
+    if from_hdr is not None:
+        return from_hdr, f"заголовок {from_hdr:.0%}"
+    if from_tot is not None:
+        return from_tot, f"ИТОГО с НДС / без НДС = {from_tot:.2%}"
+    return None, "ставка НДС не найдена"
+
+
+def revat(records: list[dict], new_vat: float = NEW_VAT_DEFAULT) -> dict:
+    """
+    Kayıtlardaki KDV'li birim fiyatları yeni orana çevirir.
+
+        нетто      = брутто / (1 + текущая ставка)
+        новое НДС  = нетто * new_vat
+        новое брутто = нетто * (1 + new_vat)
+
+    Orijinal değerler *_gross0, KDV'siz değerler *_net alanlarında saklanır;
+    mat/smr/kos/tot alanları YENİ brüt fiyatla değiştirilir — böylece
+    eşleştirme ve ortalama zinciri değişmeden yeni fiyatlarla çalışır.
+    Oranı tespit edilemeyen kayıt dokunulmadan bırakılır.
+    """
+    stats = {"converted": 0, "already": 0, "unknown": 0, "rates": {}}
+    for s in records:
+        v = s.get("vat")
+        for k in ("mat", "smr", "kos", "tot"):
+            s[k + "_gross0"] = s[k]
+        if v is None:
+            s["vat_new"] = None
+            s["vat_note"] = "ставка не определена — цена оставлена как есть"
+            stats["unknown"] += 1
+            continue
+        if abs(v - new_vat) > 1e-9:
+            stats["rates"][v] = stats["rates"].get(v, 0) + 1
+        f = (1.0 + new_vat) / (1.0 + v)
+        for k in ("mat", "smr", "kos", "tot"):
+            net = s[k] / (1.0 + v)
+            s[k + "_net"] = net
+            s[k + "_vat"] = net * new_vat
+            s[k] = s[k] * f
+        s["vat_new"] = new_vat
+        s["vat_factor"] = f
+        if abs(v - new_vat) < 1e-9:
+            stats["already"] += 1
+        else:
+            stats["converted"] += 1
+    return stats
 
 
 def clone_style(dst, src_cell):
@@ -330,6 +435,9 @@ def extract_sources(src_dir: str) -> tuple[list[dict], list[dict]]:
         m = re.search(r"_(\d+)-ТУ", base)
         tender = (m.group(1) + "-ТУ") if m else os.path.splitext(base)[0]
 
+        # dosyada uygulanmış mevcut KDV (НДС) oranı
+        vat, vat_note = detect_vat(ws, hdr)
+
         n = 0
         for r in range(sub + 1, ws.max_row + 1):
             a = ws.cell(r, 1).value
@@ -355,13 +463,15 @@ def extract_sources(src_dir: str) -> tuple[list[dict], list[dict]]:
                 "name": str(name).strip(),
                 "unit": str(ws.cell(r, c_unit).value or "").strip(),
                 "qty": _num(ws.cell(r, c_qty).value),
+                "vat": vat, "vat_note": vat_note,
                 "mat": mat or 0.0, "smr": smr or 0.0, "kos": kos or 0.0,
                 "tot": tot if tot is not None else (mat or 0) + (smr or 0) + (kos or 0),
             })
             n += 1
 
         report.append({"file": base, "items": n, "contractor": contractor,
-                       "tender": tender, "note": "ok"})
+                       "tender": tender, "vat": vat, "vat_note": vat_note,
+                       "note": "ok"})
 
     return records, report
 
@@ -531,6 +641,15 @@ def fill_target(target_path: str, sources: list[dict], out_path: str,
         smr = round(mean([s["smr"] for s in used]), 2)
         kos = round(mean([s["kos"] for s in used]), 2)
 
+        # KDV kırılımı: kaynaklar zaten yeni orana çevrilmiş durumda
+        # (bkz. revat) — burada yalnızca net ve KDV tutarı raporlanır.
+        def _avg(key, fb):
+            return round(mean([s.get(key, s[fb]) for s in used]), 2)
+        mat_net, smr_net, kos_net = _avg("mat_net", "mat"), _avg("smr_net", "smr"), _avg("kos_net", "kos")
+        mat_old, smr_old, kos_old = (_avg("mat_gross0", "mat"), _avg("smr_gross0", "smr"),
+                                     _avg("kos_gross0", "kos"))
+        vat_rates = sorted({s["vat"] for s in used if s.get("vat") is not None})
+
         # yazma isteği kuyruğa alınır; dosyaya cerrahi yazıcı ile işlenir
         pending[(r, c_mat)] = mat
         pending[(r, c_smr)] = smr
@@ -541,6 +660,12 @@ def fill_target(target_path: str, sources: list[dict], out_path: str,
         ref_text[r] = f"ср. по {len(used)} расц.: {ref}"
         rows_out.append({"row": r, "no": no_col, "name": name, "unit": unit,
                          "qty": qty, "mat": mat, "smr": smr, "kos": kos,
+                         "mat_net": mat_net, "smr_net": smr_net, "kos_net": kos_net,
+                         "mat_vat": round(mat - mat_net, 2),
+                         "smr_vat": round(smr - smr_net, 2),
+                         "kos_vat": round(kos - kos_net, 2),
+                         "mat_old": mat_old, "smr_old": smr_old, "kos_old": kos_old,
+                         "vat_src": vat_rates,
                          "ref": ref, "mode": mode, "used": len(used),
                          "sources": [{"tender": s["tender"], "contractor": s["contractor"],
                                       "name": s["name"], "unit": s["unit"],
@@ -689,6 +814,36 @@ def write_report(result: dict, sources: list[dict], path: str) -> str:
     L.append("# Расчетная стоимость — заполнено по подписанным контрактным сметам\n")
     L.append(f"Источников: **{src_files}** смет, **{result['stats']['sources_used']}** расценок. "
              f"Заполнено **{result['stats']['filled']}/{result['stats']['targets']}** позиций.\n")
+    # ------------------------------------------------------------ НДС
+    nv = result.get("new_vat")
+    if nv is not None:
+        L.append(f"\n## Пересчёт НДС → **{nv:.0%}**\n")
+        L.append("Из каждой цены вычтен НДС по ставке, фактически применённой "
+                 "в самой смете, затем к полученной нетто-цене начислен новый НДС:\n")
+        L.append("```\n"
+                 "нетто        = цена сметы / (1 + ставка сметы)\n"
+                 f"НДС {nv:.0%}      = нетто × {nv:.2f}\n"
+                 f"новая цена   = нетто × {1 + nv:.2f}\n"
+                 "```\n")
+        L.append("Ставка определялась по заголовку «Цена за ед. изм., … с учетом НДС X%» "
+                 "и независимо проверялась по строкам «ИТОГО с учетом НДС» / "
+                 "«ИТОГО без учета НДС».\n")
+        L.append("\n| Смета | Контрагент | Расценок | Ставка в смете | Коэфф. | Проверка |")
+        L.append("|---|---|---:|:--:|---:|---|")
+        for sr in sorted(result.get("source_vat", []), key=lambda x: str(x.get("tender"))):
+            v = sr.get("vat")
+            rate = "—" if v is None else f"{v:.0%}"
+            k = "—" if v is None else f"×{(1 + nv) / (1 + v):.6f}"
+            L.append(f"| {sr.get('tender')} | {sr.get('contractor')} | {sr.get('items')} | "
+                     f"{rate} | {k} | {sr.get('vat_note')} |")
+        vs = result.get("vat_stats") or {}
+        rates = ", ".join(f"{r:.0%} — {n} расц."
+                          for r, n in sorted((vs.get("rates") or {}).items()))
+        L.append(f"\nПересчитано расценок: **{vs.get('converted', 0)}** ({rates}); "
+                 f"уже по {nv:.0%}: **{vs.get('already', 0)}**; "
+                 f"ставка не определена: **{vs.get('unknown', 0)}**.\n")
+        L.append(f"В столбцы **{tc['mat']} / {tc['smr']} / {tc['kos']}** записана "
+                 f"итоговая цена **с учётом НДС {nv:.0%}**.\n")
     L.append(f"Изменены только столбцы: **{tc['mat']} Материалы · {tc['smr']} СМР · "
              f"{tc['kos']} Косвенные расходы · {tc['ref']} Источник расценки**. "
              f"Ни одна другая ячейка, формула, строка или столбец файла не затронуты. "
@@ -707,6 +862,23 @@ def write_report(result: dict, sources: list[dict], path: str) -> str:
     t = result["totals"]
     L.append(f"\n**Итого (цена × кол-во):** Материалы {f(t['mat'])} · СМР {f(t['smr'])} · "
              f"Косвенные {f(t['kos'])} · **Всего {f(t['all'])}**\n")
+    if result.get("new_vat") is not None:
+        nv = result["new_vat"]
+        L.append(f"\n## Пересчёт НДС по позициям (нетто → НДС {nv:.0%} → брутто)\n")
+        L.append(f"| Стр. | Наименование работ | Ставка смет | "
+                 f"Мат. нетто | Мат. НДС | Мат. {tc['mat']} | "
+                 f"СМР нетто | СМР НДС | СМР {tc['smr']} | "
+                 f"Косв. нетто | Косв. НДС | Косв. {tc['kos']} |")
+        L.append("|---:|---|:--:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+        for r in result["rows"]:
+            if r["mat"] is None:
+                continue
+            nm = r["name"] if len(r["name"]) <= 70 else r["name"][:67] + "…"
+            vr = ", ".join(f"{x:.0%}" for x in r.get("vat_src", [])) or "—"
+            L.append(f"| {r['row']} | {nm} | {vr} | "
+                     f"{f(r['mat_net'])} | {f(r['mat_vat'])} | **{f(r['mat'])}** | "
+                     f"{f(r['smr_net'])} | {f(r['smr_vat'])} | **{f(r['smr'])}** | "
+                     f"{f(r['kos_net'])} | {f(r['kos_vat'])} | **{f(r['kos'])}** |")
 
     if result["unmatched"]:
         L.append("\n## Без аналога (оставлено пустым, выделено жёлтым)\n")
@@ -736,12 +908,22 @@ def write_report(result: dict, sources: list[dict], path: str) -> str:
 
 # ============================================================== 4) TEK ADIM
 def run(target_path: str, src_dir: str, out_path: str, report_path: str,
-        min_sim: float = MIN_SIM_DEFAULT, max_use: int = MAX_USE_DEFAULT) -> dict:
-    """Uçtan uca: kaynakları oku -> eşleştir -> doldur -> rapor yaz."""
+        min_sim: float = MIN_SIM_DEFAULT, max_use: int = MAX_USE_DEFAULT,
+        new_vat: float | None = NEW_VAT_DEFAULT) -> dict:
+    """
+    Uçtan uca: kaynakları oku -> KDV'yi yeni orana çevir -> eşleştir ->
+    doldur -> rapor yaz.
+
+    new_vat=None verilirse KDV dönüşümü yapılmaz (eski davranış).
+    """
     sources, src_report = extract_sources(src_dir)
     if not sources:
         raise ValueError(f"'{src_dir}' klasorunde fiyatli kalem iceren .xlsx bulunamadi.")
+    vat_stats = revat(sources, new_vat) if new_vat is not None else None
     result = fill_target(target_path, sources, out_path, min_sim, max_use)
+    result["new_vat"] = new_vat
+    result["vat_stats"] = vat_stats
+    result["source_vat"] = [r for r in src_report if r.get("note") == "ok"]
     result["report_md"] = write_report(result, sources, report_path)
     result["report_path"] = report_path
     result["source_report"] = src_report
