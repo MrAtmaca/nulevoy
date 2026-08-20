@@ -1,0 +1,119 @@
+{% extends "base.html" %}
+{% block title %}Годы предложений и инфляция{% endblock %}
+{% block body %}
+
+<style>
+  .yr-grid { display: flex; flex-wrap: wrap; gap: 14px; margin: 12px 0 4px; }
+  .yr-grid label { min-width: 150px; }
+  .yr-grid input { width: 100%; }
+  table.files { width: 100%; border-collapse: collapse; margin-top: 8px; }
+  table.files th, table.files td { padding: 6px 8px; border-bottom: 1px solid #e6e6e6;
+                                   text-align: left; font-size: 14px; }
+  table.files td.y input { width: 80px; }
+  .q { font-size: 17px; line-height: 1.5; }
+</style>
+
+<div class="card">
+  <h1>Шаг 2 — годы предложений и инфляция</h1>
+
+  <p class="q">
+    {% if found %}
+      Из имён загруженных файлов определены годы:
+      <b>{{ found|join(', ') }}</b>.<br>
+      Укажите, пожалуйста, годовые темпы инфляции (%) за эти годы и по текущий
+      год — цены смет прошлых лет будут приведены к уровню
+      <b>{{ base_year }} г.</b>
+    {% else %}
+      <b>В именах загруженных файлов год не найден.</b> Индексацию можно
+      выполнить, только если год указан в имени файла
+      (например <code>Оферта_285-ТУ_лот №1 - 2025.xlsx</code>)
+      либо задан вручную в таблице ниже.
+    {% endif %}
+  </p>
+
+  <form method="post" action="{{ url_for('process') }}">
+    <input type="hidden" name="mode" value="staged">
+
+    <h3>Годовая инфляция, %</h3>
+    <div class="yr-grid">
+      {% for y in span %}
+      <label>{{ y }} год
+        <input type="text" name="infl_{{ y }}" inputmode="decimal"
+               placeholder="напр. 25,00" autocomplete="off">
+      </label>
+      {% endfor %}
+    </div>
+    <small>Оставьте поле пустым — этот год в коэффициент не войдёт (в отчёте
+      будет предупреждение). Ставка должна соответствовать валюте смет.</small>
+
+    <div class="params">
+      <label class="inline">Приводить к уровню года
+        <input type="number" name="base_year" min="2000" max="2049"
+               value="{{ base_year }}">
+        <small>Целевой («сегодняшний») год индексации.</small>
+      </label>
+
+      <label class="inline">Доля {{ base_year }} года, %
+        <input type="number" name="base_fraction" min="0" max="100"
+               value="{{ base_fraction }}">
+        <small>Сколько процентов годового темпа {{ base_year }} г. применить —
+          по умолчанию прошедшая часть года.</small>
+      </label>
+
+      <label class="inline">Дата предложения внутри своего года
+        <select name="offer_pos">
+          <option value="0.5" selected>середина года</option>
+          <option value="1">конец года</option>
+          <option value="0">начало года</option>
+        </select>
+        <small>Инфляция года предложения учитывается только за оставшуюся часть
+          этого года. «Середина» — нейтральный вариант, если месяц неизвестен.</small>
+      </label>
+    </div>
+
+    <h3>Файлы и определённые годы <small>({{ files|length }})</small></h3>
+    {% if unknown %}
+    <p class="warnbox">Для {{ unknown|length }} файл(ов) год не определён —
+      укажите год вручную, иначе их цены останутся без индексации.</p>
+    {% endif %}
+    <table class="files">
+      <tr><th>Файл</th><th>Год</th><th>Как определён</th></tr>
+      {% for f in files %}
+      <tr>
+        <td><code>{{ f.file }}</code></td>
+        <td class="y">
+          <input type="number" name="year_{{ f.file }}" min="2000" max="2049"
+                 value="{{ f.year or '' }}" placeholder="—">
+        </td>
+        <td>{{ f.note }}</td>
+      </tr>
+      {% endfor %}
+    </table>
+
+    <p class="note">
+      Порог схожести {{ min_sim }}% · макс. расценок в среднем {{ max_use }} ·
+      пересчёт НДС к 22% выполняется всегда.
+    </p>
+
+    <button class="go" type="submit">Заполнить таблицу с индексацией</button>
+    <button class="btn" type="submit" name="skip" value="1">Без индексации</button>
+  </form>
+</div>
+
+<div class="card note">
+  <h3>Как считается индексация</h3>
+  <ol>
+    <li>Год предложения берётся из имени файла (числа вида
+      <code>2019…2049</code>); годы в обозначениях стандартов
+      (<code>ГОСТ 7473-2010</code>) не учитываются.</li>
+    <li>Все расценки файла относятся к этому году.</li>
+    <li>Коэффициент = произведение <code>(1 + инфляция года × доля года)</code>
+      по всем годам от предложения до целевого: инфляция каждого года берётся
+      пропорционально той его части, что попала в интервал
+      «предложение → сегодня».</li>
+    <li>Цена приводится к уровню целевого года <b>после</b> пересчёта НДС;
+      в отчёте показывается вся цепочка: цена сметы → НДС → индексация.</li>
+  </ol>
+</div>
+
+{% endblock %}

@@ -258,6 +258,154 @@ def revat(records: list[dict], new_vat: float = NEW_VAT_DEFAULT) -> dict:
     return stats
 
 
+# ---------------------------------------------------------------- ИНДЕКСАЦИЯ
+# Dosya adindan teklif yili tespiti + yillik enflasyonla bugune endeksleme.
+YEAR_MIN = 2000
+_YEAR_RX = re.compile(r"(?<!\d)(20[0-4]\d)(?!\d)")
+# ГОСТ 7473-2010, СП 22.13330-2016 gibi standart kodlarindaki yil, teklif yili degildir
+_STD_RX = re.compile(r"\d{3,6}\s*[-–.]\s*(?:19|20)\d{2}")
+
+
+def detect_year(name: str, base_year: int | None = None) -> tuple[int | None, str]:
+    """
+    Dosya adindan teklif yilini cikarir:
+        «Taseron_Teklif_2022.xlsx»            -> 2022
+        «Teklif_2024_ProjeA.xlsx»             -> 2024
+        «Оферта_..._823-ТУ_лот №1 - 2026.xlsx» -> 2026
+
+    Standart/GOST kodlarindaki yillar (ГОСТ 7473-2010) yil sanilmaz.
+    Adda birden fazla yil varsa SONUNCUSU alinir ve not dusulur.
+    Doner: (yil | None, aciklama)
+    """
+    hi = base_year if base_year else 2049
+    cleaned = _STD_RX.sub(" ", os.path.splitext(os.path.basename(name))[0])
+    found = [int(y) for y in _YEAR_RX.findall(cleaned) if YEAR_MIN <= int(y) <= hi]
+    if not found:
+        return None, "год не найден в имени файла"
+    if len(set(found)) > 1:
+        return found[-1], (f"в имени несколько лет {sorted(set(found))} — взят "
+                           f"последний ({found[-1]}), требуется проверка")
+    return found[0], f"год из имени файла: {found[0]}"
+
+
+def detect_years_in_dir(src_dir: str, base_year: int | None = None) -> list[dict]:
+    """
+    Klasordeki her .xlsx icin tespit edilen teklif yili (arayuzun «input adimi»
+    icin: islem baslamadan once hangi yillarin bulundugunu gostermek).
+    """
+    out = []
+    for p in sorted(glob.glob(os.path.join(src_dir, "*.xlsx"))):
+        base = os.path.basename(p)
+        if base.startswith("~$"):
+            continue
+        y, note = detect_year(base, base_year)
+        out.append({"file": base, "year": y, "note": note})
+    return out
+
+
+def index_factor(year: int | None, inflation: dict, base_year: int,
+                 offer_pos: float = 0.5, base_fraction: float = 1.0,
+                 include_offer_year: bool | None = None) -> tuple[float, list, list]:
+    """
+    Teklif yilindan base_year'a kumulatif enflasyon katsayisi.
+
+    Teklif, kendi yili icinde `offer_pos` konumuna yerlestirilir (0 = yil basi,
+    0.5 = yil ortasi, 1 = yil sonu); hedef nokta base_year + base_fraction.
+    Her takvim yilinin enflasyonu, [teklif; hedef] araliginin o yila dusen
+    kismi (agirlik w) kadar uygulanir:
+
+        katsayi = П (1 + инфляция_года × w_года)
+
+    Ornek: teklif 2025 ortasi, hedef 2026'nin %63'u
+        2025: w = 0.50    2026: w = 0.63
+    Doner: (katsayi, [(yil, oran, agirlik), ...], [orani girilmemis yillar])
+    """
+    if include_offer_year is not None and offer_pos is None:
+        offer_pos = 0.0 if include_offer_year else 1.0
+    offer_pos = min(max(float(0.5 if offer_pos is None else offer_pos), 0.0), 1.0)
+    base_fraction = min(max(float(base_fraction), 0.0), 1.0)
+
+    steps: list = []
+    missing: list = []
+    if year is None:
+        return 1.0, steps, missing
+    start = year + offer_pos
+    end = base_year + base_fraction
+    if end <= start:
+        return 1.0, steps, missing
+
+    f = 1.0
+    for y in range(year, base_year + 1):
+        w = min(y + 1.0, end) - max(float(y), start)
+        if w <= 1e-9:
+            continue
+        r = inflation.get(y, inflation.get(str(y)))
+        if r is None:
+            missing.append(y)
+            continue
+        f *= 1.0 + r * w
+        steps.append((y, r, round(w, 4)))
+    return f, steps, missing
+
+
+def index_prices(records: list[dict], inflation: dict, base_year: int,
+                 offer_pos: float = 0.5, base_fraction: float = 1.0,
+                 year_overrides: dict | None = None) -> dict:
+    """
+    Gecmis yil tekliflerinin birim fiyatlarini base_year seviyesine endeksler.
+
+    Endeksleme oncesi degerler *_pre_idx alanlarinda saklanir; mat/smr/kos/tot
+    endekslenmis fiyatla degistirilir — eslestirme ve ortalama zinciri
+    degismeden guncel fiyatlarla calisir. Yili bilinmeyen dosya dokunulmaz.
+
+    year_overrides: {dosya_adi: yil} — ada guvenilmedigi durumda elle atama.
+    """
+    # oran yüzde (25 -> %25) veya kesir (0.25 -> %25) olarak verilebilir;
+    # normalizasyon YALNIZCA burada yapılır.
+    inflation = {int(k): (float(v) / 100.0 if abs(float(v)) >= 1.0 else float(v))
+                 for k, v in (inflation or {}).items() if v not in (None, "")}
+    ov = {str(k).strip().lower(): int(v)
+          for k, v in (year_overrides or {}).items() if v}
+    cache: dict = {}
+    stats = {"base_year": base_year, "offer_pos": offer_pos,
+             "base_fraction": base_fraction, "inflation": dict(inflation),
+             "files": {}, "years": {}, "missing": [], "indexed": 0,
+             "unchanged": 0, "unknown_year": 0}
+    missing: set = set()
+    for s in records:
+        base = os.path.basename(s["file"])
+        y = ov.get(base.lower())
+        note = f"год задан вручную: {y}" if y else None
+        if y is None:
+            y, note = detect_year(base, base_year)
+        s["year"], s["year_note"] = y, note
+        if y not in cache:
+            cache[y] = index_factor(y, inflation, base_year,
+                                    offer_pos, base_fraction)
+        f, steps, miss = cache[y]
+        missing.update(miss)
+        for k in ("mat", "smr", "kos", "tot"):
+            s.setdefault(k + "_gross0", s[k])   # KDV çevrimi yapılmadıysa da
+            s[k + "_pre_idx"] = s[k]            # «цена сметы» doğru kalsın
+            s[k] = s[k] * f
+        s["idx_factor"] = f
+        s["idx_steps"] = steps
+        if base not in stats["files"]:
+            stats["files"][base] = {"year": y, "factor": f, "steps": steps,
+                                    "note": note, "missing": miss, "items": 0}
+        stats["files"][base]["items"] += 1
+        key = "—" if y is None else y
+        stats["years"][key] = stats["years"].get(key, 0) + 1
+        if y is None:
+            stats["unknown_year"] += 1
+        elif abs(f - 1.0) > 1e-12:
+            stats["indexed"] += 1
+        else:
+            stats["unchanged"] += 1
+    stats["missing"] = sorted(missing)
+    return stats
+
+
 def clone_style(dst, src_cell):
     dst.font = copy(src_cell.font)
     dst.fill = copy(src_cell.fill)
@@ -650,6 +798,13 @@ def fill_target(target_path: str, sources: list[dict], out_path: str,
                                      _avg("kos_gross0", "kos"))
         vat_rates = sorted({s["vat"] for s in used if s.get("vat") is not None})
 
+        # endeksleme kirilimi: kaynaklar zaten base_year seviyesine cevrilmis
+        # (bkz. index_prices) — burada endeksleme oncesi ortalama raporlanir.
+        mat_pre, smr_pre, kos_pre = (_avg("mat_pre_idx", "mat"), _avg("smr_pre_idx", "smr"),
+                                     _avg("kos_pre_idx", "kos"))
+        years_src = sorted({s["year"] for s in used if s.get("year") is not None})
+        idx_facs = sorted({round(s.get("idx_factor", 1.0), 6) for s in used})
+
         # yazma isteği kuyruğa alınır; dosyaya cerrahi yazıcı ile işlenir
         pending[(r, c_mat)] = mat
         pending[(r, c_smr)] = smr
@@ -666,6 +821,8 @@ def fill_target(target_path: str, sources: list[dict], out_path: str,
                          "kos_vat": round(kos - kos_net, 2),
                          "mat_old": mat_old, "smr_old": smr_old, "kos_old": kos_old,
                          "vat_src": vat_rates,
+                         "mat_pre": mat_pre, "smr_pre": smr_pre, "kos_pre": kos_pre,
+                         "years_src": years_src, "idx_factors": idx_facs,
                          "ref": ref, "mode": mode, "used": len(used),
                          "sources": [{"tender": s["tender"], "contractor": s["contractor"],
                                       "name": s["name"], "unit": s["unit"],
@@ -844,6 +1001,54 @@ def write_report(result: dict, sources: list[dict], path: str) -> str:
                  f"ставка не определена: **{vs.get('unknown', 0)}**.\n")
         L.append(f"В столбцы **{tc['mat']} / {tc['smr']} / {tc['kos']}** записана "
                  f"итоговая цена **с учётом НДС {nv:.0%}**.\n")
+    # ------------------------------------------------ ИНДЕКСАЦИЯ (инфляция)
+    ix = result.get("idx_stats")
+    if ix:
+        by = ix["base_year"]
+        L.append(f"\n## Индексация цен прошлых лет → уровень **{by} г.**\n")
+        L.append("Год предложения определяется по имени файла сметы; цены смет "
+                 "прошлых лет приводятся к текущему уровню накопленной инфляцией:\n")
+        L.append("```\n"
+                 "коэффициент     = П (1 + инфляция года × доля года)\n"
+                 f"цена {by} г.  = цена сметы × коэффициент\n"
+                 "```\n")
+        pos = {0.0: "начало", 0.5: "середина", 1.0: "конец"}.get(
+            round(float(ix["offer_pos"]), 2), f"{ix['offer_pos']:.0%} года")
+        L.append(f"Дата предложения внутри своего года принята как **{pos} года**, "
+                 f"целевая точка — **{ix['base_fraction']:.0%}** {by} года. Инфляция "
+                 f"каждого календарного года применяется пропорционально той его "
+                 f"части, которая попала в интервал «предложение → сегодня».\n")
+
+        L.append("\n| Год | Инфляция, % |")
+        L.append("|---:|---:|")
+        for y in sorted(ix["inflation"]):
+            L.append(f"| {y} | {ix['inflation'][y] * 100:.2f} |")
+
+        L.append("\n| Смета (файл) | Год | Расценок | Цепочка индексации | Коэфф. | Примечание |")
+        L.append("|---|:--:|---:|---|---:|---|")
+        for fname in sorted(ix["files"]):
+            d = ix["files"][fname]
+            chain = " × ".join(f"(1+{r:.4f}×{w:g})" for _y, r, w in d["steps"]) or "—"
+            miss = f"; НЕТ ставки за {d['missing']}" if d["missing"] else ""
+            L.append(f"| {fname} | {d['year'] or '—'} | {d['items']} | {chain} | "
+                     f"×{d['factor']:.6f} | {d['note']}{miss} |")
+
+        yline = ", ".join(f"{k} — {v} расц."
+                          for k, v in sorted(ix["years"].items(), key=lambda x: str(x[0])))
+        L.append(f"\nПо годам: {yline}.")
+        L.append(f"Проиндексировано расценок: **{ix['indexed']}**; "
+                 f"без изменения: **{ix['unchanged']}**; "
+                 f"год не определён: **{ix['unknown_year']}**.\n")
+        if ix["missing"]:
+            L.append(f"> ⚠ Не заданы ставки инфляции за годы: "
+                     f"**{', '.join(str(y) for y in ix['missing'])}** — эти годы "
+                     f"в коэффициент не вошли.\n")
+        if ix["unknown_year"]:
+            L.append("> ⚠ Для расценок без определённого года цены оставлены как есть "
+                     "(без индексации).\n")
+        L.append(f"В столбцы **{tc['mat']} / {tc['smr']} / {tc['kos']}** записана цена "
+                 f"уровня **{by} г.**\n")
+
     L.append(f"Изменены только столбцы: **{tc['mat']} Материалы · {tc['smr']} СМР · "
              f"{tc['kos']} Косвенные расходы · {tc['ref']} Источник расценки**. "
              f"Ни одна другая ячейка, формула, строка или столбец файла не затронуты. "
@@ -880,6 +1085,43 @@ def write_report(result: dict, sources: list[dict], path: str) -> str:
                      f"{f(r['smr_net'])} | {f(r['smr_vat'])} | **{f(r['smr'])}** | "
                      f"{f(r['kos_net'])} | {f(r['kos_vat'])} | **{f(r['kos'])}** |")
 
+    # --------------------- динамика цен по позициям (смета -> НДС -> индексация)
+    if result.get("idx_stats"):
+        by = result["idx_stats"]["base_year"]
+        nvt = result.get("new_vat")
+        vlbl = f"с НДС {nvt:.0%}" if nvt is not None else "цена сметы"
+        L.append(f"\n## Сводная динамика цен по позициям (смета → {vlbl} → {by} г.)\n")
+        L.append(f"| Стр. | № | Наименование работ | Ед. | Кол-во | Годы смет | Коэфф. | "
+                 f"Цена в смете | {vlbl} | Цена {by} г. | Δ к смете | Стоимость {by} г. |")
+        L.append("|---:|---:|---|:--:|---:|:--:|---|---:|---:|---:|---:|---:|")
+        s_old = s_vat = s_idx = 0.0
+        for r in result["rows"]:
+            if r["mat"] is None:
+                continue
+            nm = r["name"] if len(r["name"]) <= 60 else r["name"][:57] + "…"
+            old = (r.get("mat_old", r["mat"]) + r.get("smr_old", r["smr"])
+                   + r.get("kos_old", r["kos"]))
+            pre = (r.get("mat_pre", r["mat"]) + r.get("smr_pre", r["smr"])
+                   + r.get("kos_pre", r["kos"]))
+            new = r["mat"] + r["smr"] + r["kos"]
+            q = r["qty"] if isinstance(r["qty"], (int, float)) else 0
+            yrs = ", ".join(str(y) for y in r.get("years_src", [])) or "—"
+            kf = ", ".join(f"×{x:.4f}" for x in r.get("idx_factors", [])) or "—"
+            dlt = f"{new / old - 1:+.2%}" if old else "—"
+            s_old += old * q
+            s_vat += pre * q
+            s_idx += new * q
+            L.append(f"| {r['row']} | {r['no']} | {nm} | {r['unit']} | {f(r['qty'])} | "
+                     f"{yrs} | {kf} | {f(round(old, 2))} | {f(round(pre, 2))} | "
+                     f"{f(round(new, 2))} | {dlt} | {f(round(new * q, 2))} |")
+        tot_d = (s_idx / s_old - 1) if s_old else 0.0
+        L.append(f"| | | **ИТОГО (цена × кол-во)** | | | | | **{f(round(s_old, 2))}** | "
+                 f"**{f(round(s_vat, 2))}** | **{f(round(s_idx, 2))}** | "
+                 f"**{tot_d:+.2%}** | **{f(round(s_idx, 2))}** |")
+        L.append(f"\nИтоговый эффект: цены смет **{f(round(s_old, 2))}** → после "
+                 f"пересчёта НДС **{f(round(s_vat, 2))}** → после индексации к {by} г. "
+                 f"**{f(round(s_idx, 2))}** (итого {tot_d:+.2%}).\n")
+
     if result["unmatched"]:
         L.append("\n## Без аналога (оставлено пустым, выделено жёлтым)\n")
         for u in result["unmatched"]:
@@ -909,21 +1151,44 @@ def write_report(result: dict, sources: list[dict], path: str) -> str:
 # ============================================================== 4) TEK ADIM
 def run(target_path: str, src_dir: str, out_path: str, report_path: str,
         min_sim: float = MIN_SIM_DEFAULT, max_use: int = MAX_USE_DEFAULT,
-        new_vat: float | None = NEW_VAT_DEFAULT) -> dict:
+        new_vat: float | None = NEW_VAT_DEFAULT,
+        inflation: dict | None = None, base_year: int | None = None,
+        offer_pos: float = 0.5, base_fraction: float = 1.0,
+        year_overrides: dict | None = None) -> dict:
     """
-    Uçtan uca: kaynakları oku -> KDV'yi yeni orana çevir -> eşleştir ->
-    doldur -> rapor yaz.
+    Uçtan uca: kaynakları oku -> KDV'yi yeni orana çevir -> geçmiş yıl
+    fiyatlarını enflasyonla endeksle -> eşleştir -> doldur -> rapor yaz.
 
-    new_vat=None verilirse KDV dönüşümü yapılmaz (eski davranış).
+    new_vat=None    verilirse KDV dönüşümü yapılmaz (eski davranış).
+    inflation=None  verilirse endeksleme yapılmaz (eski davranış).
+    inflation       {yıl: oran} — oran ondalık (0.2500) veya yüzde (25.0) olabilir.
+    base_year       endeksin hedef yılı; None ise en büyük teklif yılı.
+    offer_pos       teklifin kendi yılı içindeki konumu (0 = yıl başı,
+                    0.5 = yıl ortası, 1 = yıl sonu).
+    base_fraction   hedef yılın geçen kısmı (0..1).
     """
     sources, src_report = extract_sources(src_dir)
     if not sources:
         raise ValueError(f"'{src_dir}' klasorunde fiyatli kalem iceren .xlsx bulunamadi.")
     vat_stats = revat(sources, new_vat) if new_vat is not None else None
+
+    idx_stats = None
+    if inflation:
+        infl = {int(k): float(v) for k, v in inflation.items()
+                if v not in (None, "")}
+        if base_year is None:
+            yrs = [detect_year(r["file"])[0] for r in src_report if r.get("note") == "ok"]
+            yrs = [y for y in yrs if y] or list(infl)
+            base_year = max(yrs + list(infl)) if (yrs or infl) else None
+        if base_year:
+            idx_stats = index_prices(sources, infl, int(base_year), offer_pos,
+                                     base_fraction, year_overrides)
+
     result = fill_target(target_path, sources, out_path, min_sim, max_use)
     result["new_vat"] = new_vat
     result["vat_stats"] = vat_stats
     result["source_vat"] = [r for r in src_report if r.get("note") == "ok"]
+    result["idx_stats"] = idx_stats
     result["report_md"] = write_report(result, sources, report_path)
     result["report_path"] = report_path
     result["source_report"] = src_report

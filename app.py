@@ -49,6 +49,8 @@ app.config["MAX_CONTENT_LENGTH"] = MAX_MB * 1024 * 1024
 
 # son işlem sonucu (tek kullanıcılı yerel araç)
 LAST: dict = {}
+# yüklenen dosyalar hazır, enflasyon parametreleri bekleniyor (input adımı)
+STAGE: dict = {}
 
 
 # ------------------------------------------------------------ güvenlik: yerel
@@ -104,6 +106,46 @@ def _guess_srcdir() -> str:
     return d if glob.glob(os.path.join(d, "*.xlsx")) else ""
 
 
+def _stage_view() -> dict:
+    """«Input adımı» ekranı için veriler: tespit edilen yıllar, gerekli oranlar."""
+    files = STAGE.get("years", [])
+    found = sorted({y["year"] for y in files if y["year"]})
+    now = datetime.now()
+    base = max(found + [now.year]) if found else now.year
+    span = list(range(min(found), base + 1)) if found else [now.year]
+    return {"files": files, "found": found, "base_year": base, "span": span,
+            "unknown": [y for y in files if not y["year"]],
+            "min_sim": int(STAGE.get("min_sim", 0.6) * 100),
+            "max_use": STAGE.get("max_use", 12),
+            "base_fraction": round(now.timetuple().tm_yday / 365 * 100),
+            "cur_year": now.year}
+
+
+def _finish(res: dict, out_x: str, out_m: str, min_sim: float, max_use: int):
+    """Sonucu LAST'a yaz ve /result sayfasina yonlendir."""
+    global LAST
+    LAST = {
+        "when": datetime.now().strftime("%d.%m.%Y %H:%M:%S"),
+        "xlsx": os.path.basename(out_x),
+        "md": os.path.basename(out_m),
+        "stats": res["stats"],
+        "totals": res["totals"],
+        "cols": res["target_cols"],
+        "yellow": res["yellow_cells"],
+        "broken": res["broken_formulas"],
+        "violations": res["violations"],
+        "unmatched": res["unmatched"],
+        "flags": res["flags"],
+        "rows": res["rows"],
+        "src_report": res["source_report"],
+        "min_sim": int(min_sim * 100),
+        "max_use": max_use,
+        "new_vat": res.get("new_vat"),
+        "idx": res.get("idx_stats"),
+    }
+    return redirect(url_for("result"))
+
+
 # ------------------------------------------------------------------- rotalar
 @app.route("/")
 def index():
@@ -119,6 +161,8 @@ def process():
     """İki mod: yüklenen dosyalar veya diskteki yollar."""
     global LAST
     mode = request.form.get("mode", "upload")
+    if mode == "staged":
+        return _run_staged()
     try:
         min_sim = float(request.form.get("min_sim", 60)) / 100.0
         max_use = int(request.form.get("max_use", 12))
@@ -173,35 +217,65 @@ def process():
             work_s = src_dir
             base_name = os.path.splitext(f.filename)[0]
 
-        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        out_x = os.path.join(OUTDIR, f"{base_name}_ЗАПОЛНЕНО_{stamp}.xlsx")
-        out_m = os.path.join(OUTDIR, f"{base_name}_отчет_{stamp}.md")
-
-        res = core.run(work_t, work_s, out_x, out_m,
-                       min_sim=min_sim, max_use=max_use)
-
-        LAST = {
-            "when": datetime.now().strftime("%d.%m.%Y %H:%M:%S"),
-            "xlsx": os.path.basename(out_x),
-            "md": os.path.basename(out_m),
-            "stats": res["stats"],
-            "totals": res["totals"],
-            "cols": res["target_cols"],
-            "yellow": res["yellow_cells"],
-            "broken": res["broken_formulas"],
-            "violations": res["violations"],
-            "unmatched": res["unmatched"],
-            "flags": res["flags"],
-            "rows": res["rows"],
-            "src_report": res["source_report"],
-            "min_sim": int(min_sim * 100),
-            "max_use": max_use,
-        }
-        return redirect(url_for("result"))
+        # --- input adımı: dosya adlarından yıllar tespit edilir ve işlem
+        # başlamadan önce yıllık enflasyon oranları sorulur.
+        STAGE.clear()
+        STAGE.update({"target": work_t, "src": work_s, "base_name": base_name,
+                      "min_sim": min_sim, "max_use": max_use,
+                      "years": core.detect_years_in_dir(work_s)})
+        return render_template("years.html", **_stage_view())
 
     except Exception as e:
         tb = traceback.format_exc(limit=3)
         return render_template("error.html", msg=str(e), tb=tb), 400
+
+
+def _run_staged():
+    """İkinci adım: enflasyon oranları girildikten sonra hesabı çalıştır."""
+    if not STAGE:
+        return redirect(url_for("index"))
+    try:
+        skip = bool(request.form.get("skip"))
+        inflation, overrides = {}, {}
+        for k, v in request.form.items():
+            v = (v or "").strip().replace(",", ".")
+            if not v:
+                continue
+            if k.startswith("infl_"):
+                inflation[int(k[5:])] = float(v)
+            elif k.startswith("year_"):
+                overrides[k[5:]] = int(float(v))
+        base_year = int(request.form.get("base_year") or datetime.now().year)
+        pos = float((request.form.get("offer_pos") or "0.5").replace(",", "."))
+        pos = min(max(pos, 0.0), 1.0)
+        frac = float((request.form.get("base_fraction") or "100").replace(",", ".")) / 100.0
+        frac = min(max(frac, 0.0), 1.0)
+        if skip:
+            inflation = None
+
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        tag = "" if skip else f"_ИНДЕКС{base_year}"
+        base_name = STAGE["base_name"]
+        out_x = os.path.join(OUTDIR, f"{base_name}_ЗАПОЛНЕНО{tag}_{stamp}.xlsx")
+        out_m = os.path.join(OUTDIR, f"{base_name}_отчет{tag}_{stamp}.md")
+
+        res = core.run(STAGE["target"], STAGE["src"], out_x, out_m,
+                       min_sim=STAGE["min_sim"], max_use=STAGE["max_use"],
+                       inflation=inflation, base_year=base_year,
+                       offer_pos=pos, base_fraction=frac,
+                       year_overrides=overrides)
+        return _finish(res, out_x, out_m, STAGE["min_sim"], STAGE["max_use"])
+    except Exception as e:
+        tb = traceback.format_exc(limit=3)
+        return render_template("error.html", msg=str(e), tb=tb), 400
+
+
+@app.route("/years")
+def years():
+    """Son yüklemenin «input adımı» ekranını yeniden göster."""
+    if not STAGE:
+        return redirect(url_for("index"))
+    return render_template("years.html", **_stage_view())
 
 
 @app.route("/result")
@@ -243,10 +317,16 @@ def api_run():
     try:
         res = core.run(work_t, s, out_x, out_m,
                        min_sim=float(d.get("min_sim", 0.60)),
-                       max_use=int(d.get("max_use", 12)))
+                       max_use=int(d.get("max_use", 12)),
+                       inflation=d.get("inflation") or None,
+                       base_year=d.get("base_year"),
+                       offer_pos=float(d.get("offer_pos", 0.5)),
+                       base_fraction=float(d.get("base_fraction", 1.0)),
+                       year_overrides=d.get("year_overrides"))
     except Exception as e:
         return jsonify({"error": str(e)}), 400
     return jsonify({"stats": res["stats"], "totals": res["totals"],
+                    "idx_stats": res.get("idx_stats"),
                     "yellow_cells": res["yellow_cells"],
                     "broken_formulas": res["broken_formulas"],
                     "violations": res["violations"],
