@@ -27,6 +27,7 @@ import openpyxl
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import xlsx_patch  # noqa: E402
+import core         # noqa: E402  (yalnızca BG satırlarını tanımak için)
 
 sys.stdout.reconfigure(encoding="utf-8")
 
@@ -189,8 +190,15 @@ def main(orig: str, new: str) -> int:
            and b.cell(r, 8).value is not None]
     filled = yellow = mismatch = 0
     ylist = []
+    bg_skip = []
     for r in tgt:
+        # «Банковская гарантия …»: değer YALNIZCA СМР (K) sütununa yazılır,
+        # Материалы/Косвенные kasten değiştirilmez — sarı da beklenmez.
+        is_bg = core.bg_key(b.cell(r, 4).value) is not None
         for col in PRICE_COLS:
+            if is_bg and col != "K":
+                bg_skip.append(f"{col}{r}")
+                continue
             cell = b[f"{col}{r}"]
             rgb = cell.fill.fgColor.rgb if cell.fill and cell.fill.fgColor else None
             is_y = cell.fill.fill_type == "solid" and rgb == "FFFFFF00"
@@ -201,7 +209,11 @@ def main(orig: str, new: str) -> int:
                 ylist.append(f"{col}{r}")
             if has == is_y:          # dolu+sarı ya da boş+sarı-değil → tutarsız
                 mismatch += 1
-    print(f"  kalem satiri: {len(tgt)} · dolu hucre: {filled}/{len(tgt) * len(PRICE_COLS)} · sari: {yellow}")
+    print(f"  kalem satiri: {len(tgt)} · dolu hucre: {filled}/"
+          f"{len(tgt) * len(PRICE_COLS) - len(bg_skip)} · sari: {yellow}")
+    if bg_skip:
+        print(f"  BG satirlarinda denetim disi (yalnizca K yazilir): "
+              f"{', '.join(bg_skip)}")
     check(mismatch == 0, "sari isaretleme tutarli (bos<=>sari)", f"{mismatch} tutarsiz")
     if ylist:
         print(f"  sari hucreler: {', '.join(ylist)}")

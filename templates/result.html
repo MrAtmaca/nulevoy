@@ -99,6 +99,56 @@
 </div>
 {% endif %}
 
+
+{% if r.bg %}
+<div class="card">
+  <h3>Банковские гарантии — рассчитаны по формуле</h3>
+  <p class="hint">
+    База расчёта — <b>{{ r.bg.base_total|money }} ₽</b>: сумма
+    «цена × кол-во» по всем <b>остальным</b> позициям таблицы (сами позиции БГ
+    в базу не входят, иначе расчёт был бы циклическим).
+    Параметры: срок работ {{ r.bg.disp.work_months }} мес ·
+    аванс {{ r.bg.disp.advance_pct }} ·
+    комиссия банка {{ r.bg.disp.bank_fee_pct }} ·
+    performance bond {{ r.bg.disp.perf_bond_pct }} ·
+    гар. удержание {{ r.bg.disp.retention_pct }} ·
+    срок гарантии {{ r.bg.disp.guarantee_months }} мес ·
+    НДС {{ r.bg.disp.vat }}.
+  </p>
+  <table class="grid">
+    <tr>
+      <th>Стр.</th><th>Позиция</th><th>База × %</th><th>Сумма</th>
+      <th>Комиссия × срок/12</th><th>Без НДС</th><th>НДС</th>
+      <th>Стоимость БГ</th><th>Кол-во</th><th>{{ r.cols.smr }} за ед.</th>
+    </tr>
+    {% for b in r.bg.rows %}
+    <tr class="{% if not b.calc %}empty{% endif %}">
+      <td>{{ b.row }}</td>
+      <td class="nm" title="{{ b.name }}">{{ b.title }}</td>
+      {% if b.calc %}
+      <td class="num">{{ b.calc.base|money }} × {{ b.disp.pct }}</td>
+      <td class="num">{{ b.calc.amount|money }}</td>
+      <td class="num">{{ b.disp.fee }} × {{ b.disp.term }}/12</td>
+      <td class="num">{{ b.calc.net|money }}</td>
+      <td class="num">{{ b.calc.vat_sum|money }}</td>
+      <td class="num b">{{ b.calc.gross|money }}</td>
+      <td class="num">{{ b.qty|money }}</td>
+      <td class="num b">{{ b.price|money }}</td>
+      {% else %}
+      <td colspan="8"><span class="ymark">{{ b.reason }}</span></td>
+      {% endif %}
+    </tr>
+    {% endfor %}
+  </table>
+  <p class="hint">
+    Значение записано <b>только</b> в столбец <code>{{ r.cols.smr }}</code>
+    (СМР) этих строк; <code>{{ r.cols.mat }}</code> и
+    <code>{{ r.cols.kos }}</code> не изменяются. Полная расшифровка расчёта —
+    в столбце <code>{{ r.cols.ref }}</code> файла и в отчёте.
+  </p>
+</div>
+{% endif %}
+
 <div class="card">
   <h3>Все позиции <small>({{ r.rows|length }})</small></h3>
   <input class="filter" id="q" type="search" placeholder="Фильтр по наименованию, методу или источнику…">

@@ -88,6 +88,15 @@ def _clear(path):
     os.makedirs(path, exist_ok=True)
 
 
+def _inside(parent: str, path: str) -> bool:
+    """path, parent klasörünün içinde mi? (silme kazasını önlemek için)"""
+    try:
+        parent = os.path.abspath(parent)
+        return os.path.commonpath([parent, os.path.abspath(path)]) == parent
+    except ValueError:                  # farklı sürücüler (C: vs D:)
+        return False
+
+
 def _guess_target() -> str:
     """Formda onerilecek svodnaya tablo yolu: $SMETA_TARGET > work/target > bos."""
     env = os.environ.get("SMETA_TARGET", "")
@@ -113,12 +122,17 @@ def _stage_view() -> dict:
     now = datetime.now()
     base = max(found + [now.year]) if found else now.year
     span = list(range(min(found), base + 1)) if found else [now.year]
+    bg = STAGE.get("bg") or {"rows": [], "hints": {}}
     return {"files": files, "found": found, "base_year": base, "span": span,
             "unknown": [y for y in files if not y["year"]],
             "min_sim": int(STAGE.get("min_sim", 0.6) * 100),
             "max_use": STAGE.get("max_use", 12),
             "base_fraction": round(now.timetuple().tm_yday / 365 * 100),
-            "cur_year": now.year}
+            "cur_year": now.year,
+            "bg_rows": bg.get("rows", []),
+            # 6.0 -> «6» (в форме числа без лишнего .0)
+            "bg_hints": {k: f"{v:g}" for k, v in (bg.get("hints") or {}).items()},
+            "bg_vat": int(core.BG_VAT_DEFAULT * 100)}
 
 
 def _finish(res: dict, out_x: str, out_m: str, min_sim: float, max_use: int):
@@ -142,6 +156,7 @@ def _finish(res: dict, out_x: str, out_m: str, min_sim: float, max_use: int):
         "max_use": max_use,
         "new_vat": res.get("new_vat"),
         "idx": res.get("idx_stats"),
+        "bg": res.get("bg"),
     }
     return redirect(url_for("result"))
 
@@ -171,11 +186,8 @@ def process():
     min_sim = min(max(min_sim, 0.10), 1.0)
     max_use = min(max(max_use, 1), 100)
 
-    _clear(WORK)
     tgt_dir = os.path.join(WORK, "target")
     src_dir = os.path.join(WORK, "sources")
-    os.makedirs(tgt_dir, exist_ok=True)
-    os.makedirs(src_dir, exist_ok=True)
 
     try:
         if mode == "paths":
@@ -185,12 +197,27 @@ def process():
                 raise ValueError(f"Файл таблицы не найден:\n{tpath}")
             if not os.path.isdir(spath):
                 raise ValueError(f"Папка со сметами не найдена:\n{spath}")
+            # work/ TEMİZLİĞİ: bu modda smetalar yerinde okunur, work/sources'a
+            # hiçbir şey kopyalanmaz — o klasöre DOKUNULMAZ. Yalnızca eski
+            # hedef kopyası tazelenir; hedefin kendisi work/target içindeyse
+            # (formda önerilen varsayılan yol) temizlik hiç yapılmaz, aksi
+            # halde kendi girdimizi silmiş olurduk.
+            if not _inside(WORK, tpath):
+                _clear(tgt_dir)
+            os.makedirs(tgt_dir, exist_ok=True)
+            os.makedirs(src_dir, exist_ok=True)
             # orijinali korumak için kopya üzerinde çalış
             work_t = os.path.join(tgt_dir, os.path.basename(tpath))
-            shutil.copy2(tpath, work_t)
+            if os.path.abspath(work_t) != os.path.abspath(tpath):
+                shutil.copy2(tpath, work_t)
+            else:
+                work_t = tpath          # zaten work/target içinde
             work_s = spath
             base_name = os.path.splitext(os.path.basename(tpath))[0]
         else:
+            _clear(WORK)                # yükleme modu: her zaman temiz başla
+            os.makedirs(tgt_dir, exist_ok=True)
+            os.makedirs(src_dir, exist_ok=True)
             f = request.files.get("target_file")
             if not f or not f.filename:
                 raise ValueError("Не выбран файл сводной таблицы.")
@@ -222,7 +249,9 @@ def process():
         STAGE.clear()
         STAGE.update({"target": work_t, "src": work_s, "base_name": base_name,
                       "min_sim": min_sim, "max_use": max_use,
-                      "years": core.detect_years_in_dir(work_s)})
+                      "years": core.detect_years_in_dir(work_s),
+                      # üç «Банковская гарантия …» kalemi + ön dolgu önerileri
+                      "bg": core.scan_target_bg(work_t)})
         return render_template("years.html", **_stage_view())
 
     except Exception as e:
@@ -253,6 +282,19 @@ def _run_staged():
         if skip:
             inflation = None
 
+        # --- банковские гарантии: 6 параметров из формы
+        bg = None
+        if request.form.get("bg_on"):
+            bg = core.bg_params({k: request.form.get("bg_" + k)
+                                 for k in core.BG_FIELDS})
+            if bg is None and (STAGE.get("bg") or {}).get("rows"):
+                raise ValueError(
+                    "В таблице найдены позиции банковских гарантий, но не "
+                    "указана «Комиссия банка, % в год» — без неё стоимость БГ "
+                    "рассчитать нельзя.\nЗаполните поле или снимите галочку "
+                    "«Рассчитывать банковские гарантии по формуле» (тогда эти "
+                    "позиции будут заполнены средней ценой по сметам).")
+
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         tag = "" if skip else f"_ИНДЕКС{base_year}"
         base_name = STAGE["base_name"]
@@ -263,7 +305,7 @@ def _run_staged():
                        min_sim=STAGE["min_sim"], max_use=STAGE["max_use"],
                        inflation=inflation, base_year=base_year,
                        offer_pos=pos, base_fraction=frac,
-                       year_overrides=overrides)
+                       year_overrides=overrides, bg=bg)
         return _finish(res, out_x, out_m, STAGE["min_sim"], STAGE["max_use"])
     except Exception as e:
         tb = traceback.format_exc(limit=3)
@@ -322,11 +364,12 @@ def api_run():
                        base_year=d.get("base_year"),
                        offer_pos=float(d.get("offer_pos", 0.5)),
                        base_fraction=float(d.get("base_fraction", 1.0)),
-                       year_overrides=d.get("year_overrides"))
+                       year_overrides=d.get("year_overrides"),
+                       bg=core.bg_params(d.get("bg")))
     except Exception as e:
         return jsonify({"error": str(e)}), 400
     return jsonify({"stats": res["stats"], "totals": res["totals"],
-                    "idx_stats": res.get("idx_stats"),
+                    "idx_stats": res.get("idx_stats"), "bg": res.get("bg"),
                     "yellow_cells": res["yellow_cells"],
                     "broken_formulas": res["broken_formulas"],
                     "violations": res["violations"],

@@ -11,10 +11,33 @@
                                    text-align: left; font-size: 14px; }
   table.files td.y input { width: 80px; }
   .q { font-size: 17px; line-height: 1.5; }
+  .bg-grid { display: flex; flex-wrap: wrap; gap: 14px; margin: 10px 0 4px; }
+  .bg-grid label { min-width: 190px; flex: 1 1 190px; }
+  .bg-grid input { width: 100%; }
+  .bg-grid.off { opacity: .45; }
+  ul.bglist { margin: 6px 0 12px; padding-left: 20px; font-size: 14px; }
+  ul.bglist li { margin-bottom: 4px; }
+  label.chk { font-weight: 700; display: flex; gap: 8px; align-items: center; }
+  label.chk input { width: auto; margin: 0; }
+  pre.fx { background: #f4f6f8; border: 1px solid #e2e6ea; border-radius: 6px;
+           padding: 10px 12px; font-size: 13px; overflow-x: auto; margin: 8px 0; }
+  /* katlanabilir bolum: <details> — kapaliyken de icindeki input'lar gonderilir */
+  details.fold > summary { cursor: pointer; list-style: none; display: flex;
+      align-items: center; gap: 8px; font-size: 16px; font-weight: 700;
+      margin: 0 0 10px; user-select: none; }
+  details.fold > summary::-webkit-details-marker { display: none; }
+  details.fold > summary::before { content: "▾"; font-size: 12px; color: var(--dim); }
+  details.fold:not([open]) > summary::before { content: "▸"; }
+  details.fold > summary small { color: var(--dim); font-weight: 400; }
+  details.fold > summary .foldhint { margin-left: auto; font-size: 12.5px;
+      font-weight: 400; color: var(--accent); }
+  details.fold > summary:hover .foldhint { text-decoration: underline; }
+  details.fold > summary .foldhint::before { content: "скрыть"; }
+  details.fold:not([open]) > summary .foldhint::before { content: "показать"; }
 </style>
 
 <div class="card">
-  <h1>Шаг 2 — годы предложений и инфляция</h1>
+  <h1>Шаг 2 — параметры расчёта</h1>
 
   <p class="q">
     {% if found %}
@@ -71,28 +94,99 @@
       </label>
     </div>
 
-    <h3>Файлы и определённые годы <small>({{ files|length }})</small></h3>
-    {% if unknown %}
-    <p class="warnbox">Для {{ unknown|length }} файл(ов) год не определён —
-      укажите год вручную, иначе их цены останутся без индексации.</p>
-    {% endif %}
-    <table class="files">
-      <tr><th>Файл</th><th>Год</th><th>Как определён</th></tr>
-      {% for f in files %}
-      <tr>
-        <td><code>{{ f.file }}</code></td>
-        <td class="y">
-          <input type="number" name="year_{{ f.file }}" min="2000" max="2049"
-                 value="{{ f.year or '' }}" placeholder="—">
-        </td>
-        <td>{{ f.note }}</td>
-      </tr>
+
+    <h3>Банковские гарантии</h3>
+    {% if bg_rows %}
+    <p>В сводной таблице найдены позиции, стоимость которых рассчитывается
+      <b>по формуле</b> (а не усреднением по сметам). Результат пишется
+      <b>только в столбец СМР</b>:</p>
+    <ul class="bglist">
+      {% for b in bg_rows %}
+      <li><b>стр. {{ b.row }}</b> — {{ b.name }}</li>
       {% endfor %}
-    </table>
+    </ul>
+    {% else %}
+    <p class="note">Позиций «Банковская гарантия …» в таблице не найдено —
+      эти поля ни на что не повлияют.</p>
+    {% endif %}
+
+    <label class="chk">
+      <input type="checkbox" name="bg_on" id="bg_on" checked>
+      Рассчитывать банковские гарантии по формуле
+    </label>
+
+    <div class="bg-grid" id="bgfields">
+      <label>Срок работ, мес
+        <input type="text" name="bg_work_months" inputmode="decimal"
+               autocomplete="off" placeholder="напр. 12"
+               value="{{ bg_hints.work_months|default('', true) }}">
+      </label>
+      <label>Аванс, %
+        <input type="text" name="bg_advance_pct" inputmode="decimal"
+               autocomplete="off" placeholder="напр. 30"
+               value="{{ bg_hints.advance_pct|default('', true) }}">
+      </label>
+      <label>Комиссия банка, % в год
+        <input type="text" name="bg_bank_fee_pct" inputmode="decimal"
+               autocomplete="off" placeholder="напр. 5">
+      </label>
+      <label>Performance bond, %
+        <input type="text" name="bg_perf_bond_pct" inputmode="decimal"
+               autocomplete="off" placeholder="напр. 10"
+               value="{{ bg_hints.perf_bond_pct|default('', true) }}">
+      </label>
+      <label>Гарантийное удержание, %
+        <input type="text" name="bg_retention_pct" inputmode="decimal"
+               autocomplete="off" placeholder="напр. 5"
+               value="{{ bg_hints.retention_pct|default('', true) }}">
+      </label>
+      <label>Срок гарантии, мес
+        <input type="text" name="bg_guarantee_months" inputmode="decimal"
+               autocomplete="off" placeholder="напр. 24"
+               value="{{ bg_hints.guarantee_months|default('', true) }}">
+      </label>
+    </div>
+    <small>Все проценты вводятся <b>в процентах</b> (30 = 30%, 0,5 = 0,5%).
+      Предзаполнено из блока «Дополнительная информация» самой таблицы —
+      проверьте значения. Комиссия банка в таблице не указана, её нужно
+      ввести вручную; без неё расчёт не выполняется.</small>
+
+    <pre class="fx">общая стоимость = Σ (цена × кол-во) по всем остальным позициям таблицы
+
+БГ на возврат аванса                    = общая стоимость × аванс %
+                                          × комиссия банка % × срок работ / 12 × (1 + НДС {{ bg_vat }}%)
+БГ на исполнение гарантийных обязательств = общая стоимость × performance bond %
+                                          × комиссия банка % × срок работ / 12 × (1 + НДС {{ bg_vat }}%)
+БГ на исполнение обязательств по договору = общая стоимость × гар. удержание %
+                                          × комиссия банка % × срок гарантии / 12 × (1 + НДС {{ bg_vat }}%)</pre>
+
+    <details class="fold" id="foldFiles" open>
+      <summary>Файлы и определённые годы <small>({{ files|length }})</small>
+        <span class="foldhint"></span></summary>
+      {% if unknown %}
+      <p class="warnbox">Для {{ unknown|length }} файл(ов) год не определён —
+        укажите год вручную, иначе их цены останутся без индексации.</p>
+      {% endif %}
+      <table class="files">
+        <tr><th>Файл</th><th>Год</th><th>Как определён</th></tr>
+        {% for f in files %}
+        <tr>
+          <td><code>{{ f.file }}</code></td>
+          <td class="y">
+            <input type="number" name="year_{{ f.file }}" min="2000" max="2049"
+                   value="{{ f.year or '' }}" placeholder="—">
+          </td>
+          <td>{{ f.note }}</td>
+        </tr>
+        {% endfor %}
+      </table>
+    </details>
 
     <p class="note">
       Порог схожести {{ min_sim }}% · макс. расценок в среднем {{ max_use }} ·
-      пересчёт НДС к 22% выполняется всегда.
+      пересчёт НДС к 22% выполняется всегда ·
+      {% if bg_rows %}позиций БГ найдено: {{ bg_rows|length }}{% else %}
+      позиции БГ не найдены{% endif %}.
     </p>
 
     <button class="go" type="submit">Заполнить таблицу с индексацией</button>
@@ -116,4 +210,34 @@
   </ol>
 </div>
 
+{% endblock %}
+
+{% block scripts %}
+<script>
+// «Рассчитывать БГ» галочка снята -> поля БГ не отправляются
+(function () {
+  var chk = document.getElementById('bg_on'),
+      box = document.getElementById('bgfields');
+  if (!chk || !box) { return; }
+  function sync() {
+    box.classList.toggle('off', !chk.checked);
+    box.querySelectorAll('input').forEach(function (i) { i.disabled = !chk.checked; });
+  }
+  chk.addEventListener('change', sync);
+  sync();
+})();
+
+// «Файлы и определённые годы»: свёрнуто/развёрнуто запоминается локально
+// (localStorage этого браузера, наружу ничего не уходит)
+(function () {
+  var d = document.getElementById('foldFiles');
+  if (!d) { return; }
+  try {
+    if (localStorage.getItem('foldFiles') === 'closed') { d.open = false; }
+    d.addEventListener('toggle', function () {
+      localStorage.setItem('foldFiles', d.open ? 'open' : 'closed');
+    });
+  } catch (e) { /* localStorage недоступен — просто не запоминаем */ }
+})();
+</script>
 {% endblock %}

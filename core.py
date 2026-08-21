@@ -141,6 +141,218 @@ NO_ANALOG_RULES: list[tuple[str, str]] = [
 ]
 
 
+# ------------------------------------------------------- БАНКОВСКИЕ ГАРАНТИИ
+# Üç banka garantisi kalemi smeta ortalamasıyla DEĞİL, formülle hesaplanır.
+# Sonuç YALNIZCA СМР (K) sütununa yazılır; Материалы/Косвенные dokunulmaz.
+#
+#   1) на возврат аванса            : сумма = итог × % аванса          , срок работ
+#   2) на исполнение гарантийных …  : сумма = итог × % performance bond, срок работ
+#   3) на исполнение обязательств … : сумма = итог × % гар. удержания  , срок гарантии
+#
+#   стоимость БГ = сумма × комиссия банка × срок (мес) / 12 × (1 + НДС)
+#
+# «итог» (общая стоимость) = Σ (цена × кол-во) по ВСЕМ ОСТАЛЬНЫМ позициям
+# таблицы; сами три позиции БГ в базу не входят — иначе расчёт был бы
+# циклическим (стоимость БГ зависела бы от стоимости БГ).
+BG_VAT_DEFAULT = 0.22           # комиссия банка облагается НДС 22%
+
+# Kullanıcıdan alınan 6 girdi. Yüzdeler DAİMA yüzde olarak yorumlanır:
+# 30 -> 0.30, «0,5» -> 0.005. Süreler ay cinsindendir.
+BG_FIELDS = ("work_months", "advance_pct", "bank_fee_pct",
+             "perf_bond_pct", "retention_pct", "guarantee_months")
+BG_PCT_FIELDS = ("advance_pct", "bank_fee_pct", "perf_bond_pct", "retention_pct")
+
+BG_RULES: list[dict] = [
+    {"key": "advance",
+     "rx": r"банковск\w*\s+гарант\w*.*аванс",
+     "title": "Банковская гарантия на возврат аванса",
+     "pct": "advance_pct", "term": "work_months",
+     "sum_label": "аванс", "term_label": "срок работ",
+     "need": "аванс, % и срок работ, мес"},
+    {"key": "warranty",
+     "rx": r"банковск\w*\s+гарант\w*.*гарантийн\w*\s+обязательств",
+     "title": "Банковская гарантия на исполнение гарантийных обязательств",
+     "pct": "perf_bond_pct", "term": "work_months",
+     "sum_label": "performance bond", "term_label": "срок работ",
+     "need": "performance bond, % и срок работ, мес"},
+    {"key": "contract",
+     "rx": r"банковск\w*\s+гарант\w*.*обязательств.*договор",
+     "title": "Банковская гарантия на исполнение обязательств по договору",
+     "pct": "retention_pct", "term": "guarantee_months",
+     "sum_label": "гарантийное удержание", "term_label": "срок гарантии",
+     "need": "гарантийное удержание, % и срок гарантии, мес"},
+]
+BG_BY_KEY = {r["key"]: r for r in BG_RULES}
+_BG_RX = [(r["key"], re.compile(r["rx"], re.I)) for r in BG_RULES]
+
+
+def _numx(v):
+    """_num gibi, ama «=140000» türü sabit formülleri de sayıya çevirir."""
+    n = _num(v)
+    if n is not None:
+        return n
+    if isinstance(v, str) and v.startswith("="):
+        return _num(v[1:])
+    return None
+
+
+def _m(x) -> str:
+    return "—" if x is None else f"{x:,.2f}".replace(",", " ")
+
+
+def _pc(x) -> str:
+    """0.055 -> «5,5%»"""
+    if x is None:
+        return "—"
+    t = f"{x * 100:.4f}".rstrip("0").rstrip(".")
+    return t.replace(".", ",") + "%"
+
+
+def _mo(x) -> str:
+    return "—" if x is None else f"{x:g}"
+
+
+def bg_key(name) -> str | None:
+    """Kalem adı üç banka garantisinden birine mi ait? (değilse None)"""
+    for key, rx in _BG_RX:
+        if rx.search(str(name)):
+            return key
+    return None
+
+
+def bg_params(src: dict | None) -> dict | None:
+    """
+    Formdan/JSON'dan gelen 6 girdiyi normalize eder.
+    Banka komisyonu verilmemişse None döner — o zaman BG kalemleri
+    eskisi gibi smeta ortalamasıyla doldurulur.
+    """
+    if not src:
+        return None
+    out: dict = {}
+    for k in BG_FIELDS:
+        v = src.get(k)
+        if isinstance(v, str):
+            v = v.strip().replace("%", "").replace(" ", "").replace(",", ".")
+        if v in (None, ""):
+            out[k] = None
+            continue
+        try:
+            out[k] = float(v)
+        except (TypeError, ValueError):
+            out[k] = None
+    for k in BG_PCT_FIELDS:
+        if out[k] is not None:
+            out[k] = out[k] / 100.0
+    vat = src.get("vat")
+    out["vat"] = BG_VAT_DEFAULT if vat in (None, "") else float(vat)
+    if not out["bank_fee_pct"]:
+        return None
+    return out
+
+
+def bg_amounts(base_total: float, p: dict) -> dict:
+    """
+    Üç BG kaleminin tutarını hesaplar.
+    base_total: BG kalemleri hariç toplam sözleşme bedeli (KDV'li).
+    Döner: {key: {...} | None} — parametresi eksik olan kalem None.
+    """
+    fee, vat = p["bank_fee_pct"], p["vat"]
+    out: dict = {}
+    for rule in BG_RULES:
+        pct, term = p.get(rule["pct"]), p.get(rule["term"])
+        if pct is None or term is None:
+            out[rule["key"]] = None
+            continue
+        amount = base_total * pct              # аванс / PB / удержание
+        net = round(amount * fee * term / 12.0, 2)   # комиссия банка за срок
+        gross = round(net * (1.0 + vat), 2)          # + НДС
+        out[rule["key"]] = {
+            "base": round(base_total, 2), "pct": pct, "amount": round(amount, 2),
+            "fee": fee, "term": term, "vat": vat,
+            # нетто + НДС = итог копейка в копейку (все три из одних округлений)
+            "net": net, "vat_sum": round(gross - net, 2), "gross": gross,
+        }
+    return out
+
+
+def bg_text(rule: dict, d: dict) -> str:
+    """K sütunundaki değerin nasıl çıktığını anlatan denetlenebilir metin."""
+    return (f"расчёт БГ: {rule['sum_label']} = {_m(d['base'])} × {_pc(d['pct'])} "
+            f"= {_m(d['amount'])}; × комиссия банка {_pc(d['fee'])} × "
+            f"{rule['term_label']} {_mo(d['term'])} мес / 12 = {_m(d['net'])}; "
+            f"+ НДС {_pc(d['vat'])} = {_m(d['gross'])}")
+
+
+# «Дополнительная информация» blokundan öneri (ön dolgu) değerleri
+BG_HINTS: list[tuple[str, str]] = [
+    ("work_months",      r"срок\s+(выполнени\w*\s+смр|работ|смр)"),
+    ("guarantee_months", r"гаранти\w*\s+на\s+работы"),
+    ("advance_pct",      r"аванс"),
+    ("perf_bond_pct",    r"performance\s*bond"),
+    ("retention_pct",    r"гарантийн\w*\s+удержани"),
+]
+_PCT_IN_TEXT = re.compile(r"(\d+(?:[.,]\d+)?)\s*%")
+
+
+def scan_target_bg(target_path: str) -> dict:
+    """
+    Hedef tabloyu İŞLEM ÖNCESİ inceler (arayüzün «girdi adımı» için):
+      rows  — bulunan üç BG kalemi (satır, ad, key)
+      hints — «Дополнительная информация» bloğundan öneri değerler
+    Dosyaya hiçbir şey yazılmaz.
+    """
+    out: dict = {"rows": [], "hints": {}}
+    try:
+        ws = openpyxl.load_workbook(target_path).worksheets[0]
+    except Exception:
+        return out
+
+    hdr, name_col, cols = _find_header(ws)
+    if hdr:
+        c_sec = cols.get("№ раздела") or 2
+        for r in range(hdr + 2, ws.max_row + 1):
+            a = ws.cell(r, 1).value
+            if a is not None and str(a).strip().startswith("ИТОГО"):
+                break
+            nm = ws.cell(r, name_col).value
+            if not nm or ws.cell(r, c_sec).value not in (None, ""):
+                continue
+            k = bg_key(nm)
+            if k:
+                out["rows"].append({"row": r, "name": str(nm).strip(), "key": k,
+                                    "title": BG_BY_KEY[k]["title"]})
+
+    # öneri değerler YALNIZCA «Дополнительная информация» bloğundan okunur:
+    # tablo gövdesindeki kalem adları da «аванс» gibi kelimeler içeriyor.
+    start = None
+    for r in range(1, ws.max_row + 1):
+        v = ws.cell(r, 1).value
+        if isinstance(v, str) and "дополнительн" in v.lower():
+            start = r + 1
+            break
+        if start is None and isinstance(v, str) and v.strip().startswith("ИТОГО"):
+            start = r + 1                      # блок ниже итогов
+    for r in range(start or 1, ws.max_row + 1):
+        label = " ".join(str(ws.cell(r, c).value) for c in range(1, 10)
+                         if isinstance(ws.cell(r, c).value, str)).lower()
+        if not label:
+            continue
+        for field, rx in BG_HINTS:
+            if field in out["hints"] or not re.search(rx, label):
+                continue
+            val = None
+            for c in range(10, min(ws.max_column, 60) + 1):
+                val = _numx(ws.cell(r, c).value)
+                if val is not None:
+                    break
+            if val is None:                      # «…удержания 5%» — из текста
+                m = _PCT_IN_TEXT.search(label)
+                val = float(m.group(1).replace(",", ".")) if m else None
+            if val is not None:
+                out["hints"][field] = val
+    return out
+
+
 # ---------------------------------------------------------------- yardımcılar
 def _num(v):
     if v is None:
@@ -627,11 +839,16 @@ def extract_sources(src_dir: str) -> tuple[list[dict], list[dict]]:
 # ======================================================== 2) HEDEF TABLO DOLDUR
 def fill_target(target_path: str, sources: list[dict], out_path: str,
                 min_sim: float = MIN_SIM_DEFAULT,
-                max_use: int = MAX_USE_DEFAULT) -> dict:
+                max_use: int = MAX_USE_DEFAULT,
+                bg: dict | None = None) -> dict:
     """
     Hedef tabloyu doldurur ve out_path'e kaydeder.
     YALNIZCA Материалы/СМР/Косвенные расходы hücrelerine yazar; dosyadaki
     diğer hiçbir hücreye, formüle, başlığa veya biçime dokunmaz.
+
+    bg: bg_params() ile normalize edilmiş banka garantisi parametreleri.
+        Verilirse üç «Банковская гарантия …» kalemi smeta ortalamasıyla DEĞİL
+        formülle hesaplanır ve sonuç yalnızca СМР (K) sütununa yazılır.
     """
     src = [s for s in sources if s.get("tot")]
     if not src:
@@ -667,6 +884,18 @@ def fill_target(target_path: str, sources: list[dict], out_path: str,
     c_unit = cols.get("ед. изм") or cols.get("ед.изм") or 7
     c_qty = cols.get("общее кол-во") or 8
     c_sec = cols.get("№ раздела") or 2
+
+    # miktar hücresi formül olabilir (ör. "=140000"), bu yüzden hesaplanmış
+    # değeri (data_only kopya) kullanıp gerekirse sabit formülü çözeriz.
+    def qty_num(r):
+        v = wsv.cell(r, c_qty).value
+        n = _num(v)
+        if n is not None:
+            return n
+        raw = ws.cell(r, c_qty).value          # "=140000" gibi sabit formül
+        if isinstance(raw, str) and raw.startswith("="):
+            return _num(raw[1:]) or 0.0
+        return 0.0
 
     # --- teklif bloklarını bul: üst başlıkta "Цена за ед" yazan her blok bir
     # birim-fiyat grubudur. İlki = hesaplanan maliyet (bizim yazdığımız),
@@ -706,6 +935,16 @@ def fill_target(target_path: str, sources: list[dict], out_path: str,
     if not targets:
         raise ValueError("Hedef tabloda doldurulacak kalem bulunamadi.")
 
+    # --- банковские гарантии: считаются по формуле (см. BG_RULES), поэтому
+    # из обычного сопоставления со сметами исключаются.
+    tmap = {r: (nm, un) for r, nm, un in targets}
+    bg_rows: dict[int, str] = {}
+    if bg:
+        for r, nm, _un in targets:
+            k = bg_key(nm)
+            if k:
+                bg_rows[r] = k
+
     # --- karşılıklı en iyi eşleşme tabanı:
     # her kaynak reçete, en çok benzediği hedefe aittir. Böylece örneğin
     # "Ручная разработка" (el ile kazı) reçeteleri mekanize kazı satırının
@@ -729,6 +968,8 @@ def fill_target(target_path: str, sources: list[dict], out_path: str,
     ref_text[sub] = "Смета / контрагент"
 
     for r, name, unit in targets:
+        if r in bg_rows:               # ниже — отдельным расчётом по формуле
+            continue
         tu = ubase(unit)
         qty = ws.cell(r, c_qty).value
         no_col = ws.cell(r, 1).value
@@ -829,11 +1070,79 @@ def fill_target(target_path: str, sources: list[dict], out_path: str,
                                       "mat": s["mat"], "smr": s["smr"], "kos": s["kos"]}
                                      for s in used]})
 
+    # ------------------------------------------------ БАНКОВСКИЕ ГАРАНТИИ (K)
+    # База расчёта = Σ (цена × кол-во) по всем ОСТАЛЬНЫМ позициям таблицы:
+    # сами три позиции БГ в базу не входят, иначе расчёт был бы циклическим.
+    bg_info = None
+    if bg_rows:
+        base_total = 0.0
+        for row in rows_out:
+            if row["mat"] is None:
+                continue
+            base_total += ((row["mat"] + row["smr"] + row["kos"])
+                           * qty_num(row["row"]))
+        base_total = round(base_total, 2)
+        amounts = bg_amounts(base_total, bg)
+        # disp — hazır gösterim metinleri (arayüz sayı biçimiyle uğraşmasın)
+        bg_info = {"base_total": base_total, "params": dict(bg), "rows": [],
+                   "disp": {"work_months": _mo(bg["work_months"]),
+                            "guarantee_months": _mo(bg["guarantee_months"]),
+                            "vat": _pc(bg["vat"]),
+                            **{k: _pc(bg[k]) for k in BG_PCT_FIELDS}}}
+        for r in sorted(bg_rows):
+            rule = BG_BY_KEY[bg_rows[r]]
+            d = amounts.get(rule["key"])
+            nm, un = tmap[r]
+            q = qty_num(r) or 1.0
+            no_col = ws.cell(r, 1).value
+            if not d:                          # параметр не задан — не выдумываем
+                msg = f"БГ не рассчитана — не заданы: {rule['need']}"
+                ref_text[r] = msg
+                unmatched.append({"row": r, "name": nm, "unit": un, "reason": msg})
+                rows_out.append({"row": r, "no": no_col, "name": nm, "unit": un,
+                                 "qty": q, "mat": None, "smr": None, "kos": None,
+                                 "ref": msg, "mode": "расчёт БГ", "used": 0})
+                bg_info["rows"].append({"row": r, "key": rule["key"], "qty": q,
+                                        "title": rule["title"], "name": nm,
+                                        "calc": None, "reason": msg})
+                continue
+            price = round(d["gross"] / q, 2)   # K — цена за ед. изм.
+            pending[(r, c_smr)] = price
+            # J/L не трогаем: стоимость БГ относится только к СМР.
+            mat = _numx(wsv.cell(r, c_mat).value) or 0.0
+            kos = _numx(wsv.cell(r, c_kos).value) or 0.0
+            net = round(d["net"] / q, 2)       # rapordaki nettoyla birebir aynı
+            txt = bg_text(rule, d)
+            ref_text[r] = txt
+            rows_out.append({
+                "row": r, "no": no_col, "name": nm, "unit": un, "qty": q,
+                "mat": mat, "smr": price, "kos": kos,
+                "mat_net": mat, "smr_net": net, "kos_net": kos,
+                "mat_vat": 0.0, "smr_vat": round(price - net, 2), "kos_vat": 0.0,
+                "mat_old": mat, "smr_old": price, "kos_old": kos,
+                "mat_pre": mat, "smr_pre": price, "kos_pre": kos,
+                "vat_src": [d["vat"]], "years_src": [], "idx_factors": [],
+                "ref": txt, "mode": "расчёт БГ", "used": 0, "sources": [],
+            })
+            bg_info["rows"].append({"row": r, "key": rule["key"], "qty": q,
+                                    "title": rule["title"], "name": nm,
+                                    "unit": un, "price": price, "calc": d,
+                                    "text": txt,
+                                    "disp": {"sum_label": rule["sum_label"],
+                                             "term_label": rule["term_label"],
+                                             "pct": _pc(d["pct"]),
+                                             "fee": _pc(d["fee"]),
+                                             "term": _mo(d["term"])}})
+        rows_out.sort(key=lambda x: x["row"])
+
     # --- güvenlik taraması: doldurulamayan her birim fiyat hücresi SARI.
     # Sarı, yalnızca J/K/L hücrelerinin kendi biçimine uygulanır.
     yellow_cells, yellow_keys = [], set()
     for r, _nm, _un in targets:
         for c in (c_mat, c_smr, c_kos):
+            # BG satırlarında Материалы/Косвенные kasten yazılmaz — sarı değil
+            if r in bg_rows and c != c_smr:
+                continue
             if not isinstance(pending.get((r, c)), (int, float)):
                 yellow_keys.add((r, get_column_letter(c)))
                 yellow_cells.append(f"{get_column_letter(c)}{r}")
@@ -903,18 +1212,7 @@ def fill_target(target_path: str, sources: list[dict], out_path: str,
             flags.append({"row": row["row"], "name": row["name"], "calc": calc,
                           "offers": offers, "devs": devs})
 
-    # Toplamlar: miktar hücresi formül olabilir (ör. "=140000"), bu yüzden
-    # hesaplanmış değeri (data_only kopya) kullanıp gerekirse formülü çözeriz.
-    def qty_num(r):
-        v = wsv.cell(r, c_qty).value
-        n = _num(v)
-        if n is not None:
-            return n
-        raw = ws.cell(r, c_qty).value          # "=140000" gibi sabit formül
-        if isinstance(raw, str) and raw.startswith("="):
-            return _num(raw[1:]) or 0.0
-        return 0.0
-
+    # Toplamlar (qty_num yukarıda tanımlı)
     totals = {"mat": 0.0, "smr": 0.0, "kos": 0.0}
     for row in rows_out:
         if row["mat"] is None:
@@ -933,6 +1231,7 @@ def fill_target(target_path: str, sources: list[dict], out_path: str,
     from collections import Counter
     return {
         "out_path": out_path,
+        "bg": bg_info,
         "rows": rows_out,
         "unmatched": unmatched,
         "yellow_cells": yellow_cells,
@@ -1122,6 +1421,50 @@ def write_report(result: dict, sources: list[dict], path: str) -> str:
                  f"пересчёта НДС **{f(round(s_vat, 2))}** → после индексации к {by} г. "
                  f"**{f(round(s_idx, 2))}** (итого {tot_d:+.2%}).\n")
 
+    # ------------------------------------------------- БАНКОВСКИЕ ГАРАНТИИ
+    bgi = result.get("bg")
+    if bgi:
+        p = bgi["params"]
+        L.append(f"\n## Банковские гарантии — расчёт по формуле "
+                 f"(столбец {tc['smr']} СМР)\n")
+        L.append("Три позиции банковских гарантий не усредняются по сметам, "
+                 "а рассчитываются от общей стоимости работ:\n")
+        L.append("```\n"
+                 "сумма        = общая стоимость × % (аванс / PB / удержание)\n"
+                 "комиссия     = сумма × комиссия банка × срок, мес / 12\n"
+                 f"стоимость БГ = комиссия × (1 + НДС {p['vat']:.0%})\n"
+                 "```\n")
+        L.append(f"**Общая стоимость (база расчёта): {f(bgi['base_total'])}** — "
+                 f"это Σ (цена × кол-во) по всем ОСТАЛЬНЫМ позициям таблицы. "
+                 f"Сами позиции БГ в базу не входят: иначе расчёт был бы "
+                 f"циклическим (стоимость БГ зависела бы от стоимости БГ).\n")
+        L.append("\n| Параметр | Значение |")
+        L.append("|---|---:|")
+        L.append(f"| Срок работ, мес | {_mo(p['work_months'])} |")
+        L.append(f"| Аванс | {_pc(p['advance_pct'])} |")
+        L.append(f"| Комиссия банка (годовая) | {_pc(p['bank_fee_pct'])} |")
+        L.append(f"| Performance bond | {_pc(p['perf_bond_pct'])} |")
+        L.append(f"| Гарантийное удержание | {_pc(p['retention_pct'])} |")
+        L.append(f"| Срок гарантии, мес | {_mo(p['guarantee_months'])} |")
+        L.append(f"| НДС на комиссию банка | {_pc(p['vat'])} |")
+        L.append(f"\n| Стр. | Позиция | База × % | Сумма | Комиссия × срок/12 | "
+                 f"Без НДС | НДС | Стоимость БГ | Кол-во | {tc['smr']} (за ед.) |")
+        L.append("|---:|---|---|---:|---|---:|---:|---:|---:|---:|")
+        for b in bgi["rows"]:
+            d = b.get("calc")
+            if not d:
+                L.append(f"| {b['row']} | {b['title']} | — | — | — | — | — | — | "
+                         f"{f(b.get('qty'))} | ⚠ {b.get('reason')} |")
+                continue
+            L.append(f"| {b['row']} | {b['title']} | {f(d['base'])} × "
+                     f"{_pc(d['pct'])} | {f(d['amount'])} | {_pc(d['fee'])} × "
+                     f"{_mo(d['term'])}/12 | {f(d['net'])} | {f(d['vat_sum'])} | "
+                     f"**{f(d['gross'])}** | {f(b['qty'])} | "
+                     f"**{f(b['price'])}** |")
+        L.append(f"\nВ столбец **{tc['smr']}** этих строк записана стоимость БГ, "
+                 f"делённая на кол-во (столбец — цена за ед. изм.); столбцы "
+                 f"**{tc['mat']}** и **{tc['kos']}** этих строк не изменяются.\n")
+
     if result["unmatched"]:
         L.append("\n## Без аналога (оставлено пустым, выделено жёлтым)\n")
         for u in result["unmatched"]:
@@ -1154,7 +1497,8 @@ def run(target_path: str, src_dir: str, out_path: str, report_path: str,
         new_vat: float | None = NEW_VAT_DEFAULT,
         inflation: dict | None = None, base_year: int | None = None,
         offer_pos: float = 0.5, base_fraction: float = 1.0,
-        year_overrides: dict | None = None) -> dict:
+        year_overrides: dict | None = None,
+        bg: dict | None = None) -> dict:
     """
     Uçtan uca: kaynakları oku -> KDV'yi yeni orana çevir -> geçmiş yıl
     fiyatlarını enflasyonla endeksle -> eşleştir -> doldur -> rapor yaz.
@@ -1166,6 +1510,8 @@ def run(target_path: str, src_dir: str, out_path: str, report_path: str,
     offer_pos       teklifin kendi yılı içindeki konumu (0 = yıl başı,
                     0.5 = yıl ortası, 1 = yıl sonu).
     base_fraction   hedef yılın geçen kısmı (0..1).
+    bg              bg_params() çıktısı; verilirse üç banka garantisi kalemi
+                    formülle hesaplanıp СМР sütununa yazılır.
     """
     sources, src_report = extract_sources(src_dir)
     if not sources:
@@ -1184,7 +1530,7 @@ def run(target_path: str, src_dir: str, out_path: str, report_path: str,
             idx_stats = index_prices(sources, infl, int(base_year), offer_pos,
                                      base_fraction, year_overrides)
 
-    result = fill_target(target_path, sources, out_path, min_sim, max_use)
+    result = fill_target(target_path, sources, out_path, min_sim, max_use, bg)
     result["new_vat"] = new_vat
     result["vat_stats"] = vat_stats
     result["source_vat"] = [r for r in src_report if r.get("note") == "ok"]
