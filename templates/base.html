@@ -3,9 +3,19 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
 <title>{% block title %}Заполнение сводной таблицы{% endblock %}</title>
 <link rel="icon" type="image/png" href="{{ url_for('static', filename='favicon.png') }}">
 <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+<script>
+// tema secimi sayfa cizilmeden once uygulanir (yanip sonmeyi onler)
+(function () {
+  try {
+    var t = localStorage.getItem('smeta.theme');
+    if (t === 'dark' || t === 'light') { document.documentElement.dataset.theme = t; }
+  } catch (e) { /* localStorage kapali — sistem temasi kullanilir */ }
+})();
+</script>
 </head>
 <body>
 <header class="top">
@@ -18,8 +28,15 @@
         <small>заполнение по подписанным контрактным сметам</small>
       </span>
     </a>
-    <span class="badge local" title="Сервер слушает только 127.0.0.1">
-      ● локально · данные не уходят из компьютера
+    <span class="head-right">
+      <span class="badge local" title="Сервер слушает только 127.0.0.1">
+        <span class="dot"></span> локально · данные не уходят из компьютера
+      </span>
+      <button class="theme-toggle" id="themeToggle" type="button"
+              title="Светлая / тёмная тема" aria-label="Светлая / тёмная тема">
+        <span class="i-moon" aria-hidden="true">☾</span>
+        <span class="i-sun" aria-hidden="true">☀</span>
+      </button>
     </span>
   </div>
 </header>
@@ -31,6 +48,23 @@
 <footer class="wrap foot">
   Локальный инструмент · нет внешних запросов · оригинальные файлы не изменяются
 </footer>
+
+<script>
+// tema dugmesi: sistem temasi -> tersi -> ... (secim localStorage'da kalir)
+(function () {
+  var btn = document.getElementById('themeToggle');
+  if (!btn) { return; }
+  btn.addEventListener('click', function () {
+    var root = document.documentElement, cur = root.dataset.theme;
+    if (!cur) {
+      cur = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+    }
+    var next = cur === 'dark' ? 'light' : 'dark';
+    root.dataset.theme = next;
+    try { localStorage.setItem('smeta.theme', next); } catch (e) { /* yoksay */ }
+  });
+})();
+</script>
 {% block scripts %}{% endblock %}
 </body>
 </html>

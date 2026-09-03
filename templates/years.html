@@ -1,41 +1,6 @@
 {% extends "base.html" %}
 {% block title %}Годы предложений и инфляция{% endblock %}
 {% block body %}
-
-<style>
-  .yr-grid { display: flex; flex-wrap: wrap; gap: 14px; margin: 12px 0 4px; }
-  .yr-grid label { min-width: 150px; }
-  .yr-grid input { width: 100%; }
-  table.files { width: 100%; border-collapse: collapse; margin-top: 8px; }
-  table.files th, table.files td { padding: 6px 8px; border-bottom: 1px solid #e6e6e6;
-                                   text-align: left; font-size: 14px; }
-  table.files td.y input { width: 80px; }
-  .q { font-size: 17px; line-height: 1.5; }
-  .bg-grid { display: flex; flex-wrap: wrap; gap: 14px; margin: 10px 0 4px; }
-  .bg-grid label { min-width: 190px; flex: 1 1 190px; }
-  .bg-grid input { width: 100%; }
-  .bg-grid.off { opacity: .45; }
-  ul.bglist { margin: 6px 0 12px; padding-left: 20px; font-size: 14px; }
-  ul.bglist li { margin-bottom: 4px; }
-  label.chk { font-weight: 700; display: flex; gap: 8px; align-items: center; }
-  label.chk input { width: auto; margin: 0; }
-  pre.fx { background: #f4f6f8; border: 1px solid #e2e6ea; border-radius: 6px;
-           padding: 10px 12px; font-size: 13px; overflow-x: auto; margin: 8px 0; }
-  /* katlanabilir bolum: <details> — kapaliyken de icindeki input'lar gonderilir */
-  details.fold > summary { cursor: pointer; list-style: none; display: flex;
-      align-items: center; gap: 8px; font-size: 16px; font-weight: 700;
-      margin: 0 0 10px; user-select: none; }
-  details.fold > summary::-webkit-details-marker { display: none; }
-  details.fold > summary::before { content: "▾"; font-size: 12px; color: var(--dim); }
-  details.fold:not([open]) > summary::before { content: "▸"; }
-  details.fold > summary small { color: var(--dim); font-weight: 400; }
-  details.fold > summary .foldhint { margin-left: auto; font-size: 12.5px;
-      font-weight: 400; color: var(--accent); }
-  details.fold > summary:hover .foldhint { text-decoration: underline; }
-  details.fold > summary .foldhint::before { content: "скрыть"; }
-  details.fold:not([open]) > summary .foldhint::before { content: "показать"; }
-</style>
-
 <div class="card">
   <h1>Шаг 2 — параметры расчёта</h1>
 
@@ -128,7 +93,8 @@
       </label>
       <label>Комиссия банка, % в год
         <input type="text" name="bg_bank_fee_pct" inputmode="decimal"
-               autocomplete="off" placeholder="напр. 5">
+               autocomplete="off" placeholder="напр. 5"
+               value="{{ bg_hints.bank_fee_pct|default('', true) }}">
       </label>
       <label>Performance bond, %
         <input type="text" name="bg_perf_bond_pct" inputmode="decimal"
@@ -147,9 +113,12 @@
       </label>
     </div>
     <small>Все проценты вводятся <b>в процентах</b> (30 = 30%, 0,5 = 0,5%).
-      Предзаполнено из блока «Дополнительная информация» самой таблицы —
-      проверьте значения. Комиссия банка в таблице не указана, её нужно
-      ввести вручную; без неё расчёт не выполняется.</small>
+      Поля заполняются автоматически: значения из блока «Дополнительная
+      информация» самой таблицы, а где их нет — обычные значения по умолчанию
+      (срок работ 6 мес, аванс 20%, комиссия банка 3%, performance bond 3%,
+      срок гарантии 24 мес). <b>Гарантийное удержание всегда открывается как
+      1,5%</b> — независимо от того, что указано в таблице.
+      Проверьте значения и при необходимости исправьте вручную.</small>
 
     <pre class="fx">общая стоимость = Σ (цена × кол-во) по всем остальным позициям таблицы
 

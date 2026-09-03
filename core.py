@@ -6,6 +6,12 @@ ihale karşılaştırma tablosunun "Расчетная стоимость" böl�
 TAMAMEN YEREL ÇALIŞIR. Ağ erişimi yoktur, hiçbir veri dışarıya gönderilmez.
 Bu modül yalnızca dosya sistemi okur/yazar.
 
+Eşleşme kuralı: bir sözleşme reçetesinin birim fiyatı hedef satıra ancak isim
+benzerliği eşiği (varsayılan %60) aşıldığında VE reçetenin ölçü birimi (G
+sütunu, «Ед. изм») hedef satırın birimiyle uyumlu olduğunda yazılır. Birim
+uyumu ubase() ile normalize edilerek karşılaştırılır («пог.м» = «м»). Uyumlu
+birime sahip aday yoksa satır boş bırakılır, gerekçesi R sütununa yazılır.
+
 Hedef tablo sütunları (alt başlık satırından otomatik bulunur):
   Материалы          -> birim fiyat        (yazılır)
   СМР                -> birim fiyat        (yazılır)
@@ -24,6 +30,7 @@ kalem satırları Q ile birebir aynı görünür. Sütun genişliği de Q kadard
 from __future__ import annotations
 
 import glob
+import math
 import os
 import re
 import zipfile
@@ -65,18 +72,125 @@ def sim(a: str, b: str) -> float:
     return 2 * len(A & B) / (len(A) + len(B))
 
 
-# ölçü birimi normalizasyonu
+# ölçü birimi normalizasyonu (hedef tabloda G sütunu = «Ед. изм»)
 UNIT_ALIAS = {
+    # uzunluk
     "м": "m", "пог.м": "m", "погм": "m", "п.м": "m", "м.п": "m", "пм": "m",
-    "м2": "m2", "м²": "m2", "м3": "m3", "м³": "m3",
-    "т": "t", "тн": "t", "кг": "kg",
-    "шт": "ea", "компл": "set", "комп": "set",
-    "мес": "mo", "л": "l", "м/час": "h", "маш/час": "h",
+    "мп": "m", "м/п": "m", "пог.метр": "m", "метр": "m", "метров": "m",
+    # alan
+    "м2": "m2", "м²": "m2", "кв.м": "m2", "м.кв": "m2", "м^2": "m2",
+    # hacim
+    "м3": "m3", "м³": "m3", "куб.м": "m3", "м.куб": "m3", "м^3": "m3",
+    # ağırlık
+    "т": "t", "тн": "t", "тонн": "t", "тонна": "t", "тонны": "t",
+    "кг": "kg", "килограмм": "kg",
+    # adet / komple
+    "шт": "ea", "штук": "ea", "штука": "ea", "ед": "ea",
+    "компл": "set", "комп": "set", "комплект": "set", "к-т": "set", "кт": "set",
+    # zaman
+    "мес": "mo", "месяц": "mo", "месяцев": "mo",
+    "сут": "day", "сутки": "day", "день": "day",
+    "м/час": "h", "маш/час": "h", "маш.-час": "h", "машчас": "h",
+    "час": "h", "ч": "h", "смена": "shift",
+    # diğer
+    "л": "l", "литр": "l",
 }
 
 
 def ubase(u) -> str:
-    return UNIT_ALIAS.get(str(u).strip().lower().replace(" ", ""), str(u).strip().lower())
+    """Ölçü birimini karşılaştırılabilir bir anahtara indirger.
+
+    Boşluk / büyük-küçük harf / «ё» ve sondaki nokta yok sayılır, eşdeğer
+    yazımlar tek anahtara toplanır: «пог.м» = «м/п» = «м» -> "m".
+    """
+    s = str(u).strip().lower().replace("ё", "е").replace(" ", "").rstrip(".")
+    return UNIT_ALIAS.get(s, s)
+
+
+def ucompat(tu: str, su) -> bool:
+    """Kaynak reçetenin ölçü birimi hedef satırın birimiyle uyumlu mu?
+
+    `tu` hedef birimin ubase() değeridir. Hedef satırda birim yazmıyorsa
+    karşılaştırma yapılamaz; o satırda birim şartı uygulanmaz — aksi hâlde
+    hiçbir aday kalmaz ve satır gereksiz yere boş kalırdı.
+    """
+    if not tu:
+        return True
+    return ubase(su) == tu
+
+
+# --------------------------------------- ölçü birimi dönüşümü (delgi işleri)
+# Lider delgi kimi smetada metre (₽/м), kimisinde hacim (₽/м³) üzerinden
+# fiyatlanmış. İkisini aynı ortalamaya sokabilmek için metre fiyatını hacim
+# fiyatına çevirmek gerekir; bunun için delik ÇAPI şarttır ve çap yalnızca
+# kalem adından okunur — asla tahmin edilmez.
+DIA_RE = re.compile(r"(?:ø|d\s*=|диаметр\w*|шнеком)\s*(\d{2,4})\s*(?:мм)?", re.I)
+
+# Hedef kalemin çapına göre kabul aralığı: ±%50 (Ø500 için 250..750 mm).
+# Ø132 pilot delgi ile Ø500 lider delgi aynı iş değildir — matematiksel olarak
+# çevrilebilse de ortalamaya girmemesi gerekir.
+DIA_TOL = 0.5
+
+# Dönüşümde ölçeklenecek fiyat alanları. KDV ve endeksleme kırılımları da
+# ölçeklenir, aksi hâlde raporun «öncesi / sonrası» sayıları tutarsız kalır.
+_PRICE_KEYS = ("mat", "smr", "kos", "tot",
+               "mat_net", "smr_net", "kos_net",
+               "mat_gross0", "smr_gross0", "kos_gross0",
+               "mat_pre_idx", "smr_pre_idx", "kos_pre_idx")
+
+
+def parse_dia_mm(name) -> int | None:
+    """Kalem adından delik çapını mm olarak okur; okuyamazsa None.
+
+    Tanınan yazımlar: «Ø650мм», «d=500 мм», «диаметром 500мм»,
+    «шнеком 550 мм». «Ø***мм» gibi çapı belirsiz adlar None döner.
+    """
+    m = DIA_RE.search(str(name).replace("ё", "е"))
+    if not m:
+        return None
+    d = int(m.group(1))
+    return d if 50 <= d <= 3000 else None
+
+
+def m3_per_m(dia_mm: int) -> float:
+    """1 metre delginin hacmi: A = π d² / 4  (m³/m)."""
+    return math.pi * (dia_mm / 1000.0) ** 2 / 4.0
+
+
+def to_unit(s: dict, need: str, target_name: str = "") -> dict | None:
+    """Reçeteyi `need` birimine getirir; getiremezse None döner.
+
+    Birimi zaten `need` ise reçete olduğu gibi kullanılır. Tek dönüşüm delgi
+    işlerinde metre fiyatının hacim fiyatına çevrilmesidir:
+
+        ₽/м³ = (₽/м) ÷ (π d² / 4)
+
+    Çapı adında yazmayan reçete çevrilemez ve elenir — hedefin çapı ona
+    atanmaz, çünkü yanlış çap sessiz bir hesap hatası olurdu. Çapı hedeften
+    DIA_TOL kadar uzak olan reçete de elenir.
+
+    Dönüşüm KOPYA üzerinde yapılır; kaynak listesindeki reçete bozulmaz.
+    """
+    su = ubase(s["unit"])
+    if su == need:
+        return s
+    if not (su == "m" and need == "m3"):
+        return None
+    d = parse_dia_mm(s["name"])
+    if not d:
+        return None
+    dt = parse_dia_mm(target_name)
+    if dt and not (1 - DIA_TOL) * dt <= d <= (1 + DIA_TOL) * dt:
+        return None
+    a = m3_per_m(d)
+    c = dict(s)
+    for k in _PRICE_KEYS:
+        v = c.get(k)
+        if isinstance(v, (int, float)):
+            c[k] = v / a
+    c["unit"] = "м3"
+    c["unit_conv"] = f"Ø{d}: ₽/м ÷ {a:.5f}"
+    return c
 
 
 # ------------------------------------------------- anlamsal eşleşme kuralları
@@ -115,8 +229,8 @@ SEMANTIC_RULES: list[tuple[str, str, str | None, str]] = [
      "adet bazli komple grunt ankraji"),
 
     (r"бурение лидерных скважин d=",
-     r"(лидерн\w* бурени\w*|бурени\w* лидерных скважин)", None,
-     "lider delgi (birim farkli olabilir, is ayni)"),
+     r"(лидерн\w* бурени\w*|бурени\w* лидерных скважин)", "m3",
+     "lider delgi: hedef m3; metre fiyatli receteler capindan m3'e cevrilir"),
 
     (r"^обратная засыпка песком$",
      r"(обратная засыпка полости песком|засыпка песком|"
@@ -175,8 +289,13 @@ BG_RULES: list[dict] = [
      "pct": "perf_bond_pct", "term": "work_months",
      "sum_label": "performance bond", "term_label": "срок работ",
      "need": "performance bond, % и срок работ, мес"},
+    # Bu garanti farkli tablolarda iki bicimde adlandiriliyor:
+    #   «... на исполнение обязательств по договору»  ve
+    #   «... на гарантийное удержание выполненных работ»
+    # Ikisi de ayni seydir (retention_pct + guarantee_months), bu yuzden
+    # regex her iki yazimi da kabul eder.
     {"key": "contract",
-     "rx": r"банковск\w*\s+гарант\w*.*обязательств.*договор",
+     "rx": r"банковск\w*\s+гарант\w*.*(обязательств.*договор|удержани)",
      "title": "Банковская гарантия на исполнение обязательств по договору",
      "pct": "retention_pct", "term": "guarantee_months",
      "sum_label": "гарантийное удержание", "term_label": "срок гарантии",
@@ -292,6 +411,22 @@ BG_HINTS: list[tuple[str, str]] = [
     ("retention_pct",    r"гарантийн\w*\s+удержани"),
 ]
 _PCT_IN_TEXT = re.compile(r"(\d+(?:[.,]\d+)?)\s*%")
+
+# Formda («girdi adımı») kutuların ÖN DOLGUSU: tabloda karşılığı bulunamayan
+# alanlar bu sabitlerle açılır. Tablodan okunan «Дополнительная информация»
+# değerleri normalde bunların önüne geçer; kullanıcı da elle değiştirebilir.
+BG_DEFAULTS: dict[str, float] = {
+    "work_months":      6,
+    "advance_pct":      20,
+    "bank_fee_pct":     3,
+    "perf_bond_pct":    3,
+    "retention_pct":    1.5,
+    "guarantee_months": 24,
+}
+
+# Bu alanlar tabloda ne yazıyorsa yazsın HER ZAMAN BG_DEFAULTS ile açılır
+# (garanti kesintisi sözleşmelerde sabit) — kullanıcı elle değiştirebilir.
+BG_FORCED: frozenset[str] = frozenset({"retention_pct"})
 
 
 def scan_target_bg(target_path: str) -> dict:
@@ -990,34 +1125,43 @@ def fill_target(target_path: str, sources: list[dict], out_path: str,
         rule = next(((p, u) for t, p, u, _ in sem if t.search(name)), None)
         if rule:
             pat, need = rule
-            picked = [s for s in src
-                      if pat.search(s["name"]) and (need is None or ubase(s["unit"]) == need)]
+            cand = [s for s in src if pat.search(s["name"])]
+            if need is not None:
+                # Birim uyuşmuyorsa çevrilebiliyorsa çevrilir (delgide
+                # ₽/м → ₽/м³), çevrilemiyorsa aday listeden düşer.
+                cand = [c for c in (to_unit(s, need, name) for s in cand) if c]
+            picked = cand
             mode = "смысловое соответствие"
+            if any(s.get("unit_conv") for s in picked):
+                mode += " + пересчёт ₽/м→₽/м³"
 
         if not picked:
             scored = [(sim(name, s["name"]), si, s) for si, s in enumerate(src)]
             own = [(sc, s) for sc, si, s in scored if sc >= best_for_src[si] - EPS]
 
-            picked = [s for sc, s in own if sc >= min_sim and ubase(s["unit"]) == tu]
+            # KATI KURAL: bir reçetenin birim fiyatı hedef satıra ancak
+            # (a) isim benzerliği eşiği aşarsa VE (b) ölçü birimi (G sütunu)
+            # hedef satırın birimiyle uyumluysa yazılır. Birim uyuşmayan aday
+            # hiçbir kademede kullanılmaz — «мес» fiyatı «компл» satırının
+            # ortalamasına karışırsa sonuç kat kat şişer.
+            picked = [s for sc, s in own if sc >= min_sim and ucompat(tu, s["unit"])]
             mode = f"≥{int(min_sim * 100)}% + ед.изм."
             if not picked:
-                picked = [s for sc, s in own if sc >= min_sim]
-                mode = f"≥{int(min_sim * 100)}%"
-            if not picked:
+                # karşılıklılık şartı kalkar; isim eşiği + birim şartı kalır
                 picked = [s for sc, si, s in scored
-                          if sc >= min_sim and ubase(s["unit"]) == tu]
-                mode = f"≥{int(min_sim * 100)}% + ед.изм."
+                          if sc >= min_sim and ucompat(tu, s["unit"])]
+                mode = f"≥{int(min_sim * 100)}% + ед.изм. (без взаимности)"
             if not picked:
-                picked = [s for sc, si, s in scored if sc >= min_sim]
-                mode = f"≥{int(min_sim * 100)}%"
-            if not picked:
-                near = sorted([(sc, s) for sc, si, s in scored if sc >= NEAR_FALLBACK],
+                # eşik altı en yakın 3 analog — birim şartı burada da geçerli
+                near = sorted([(sc, s) for sc, si, s in scored
+                               if sc >= NEAR_FALLBACK and ucompat(tu, s["unit"])],
                               key=lambda x: -x[0])[:3]
                 picked = [s for _, s in near]
-                mode = f"ближайшие аналоги (<{int(min_sim * 100)}%)"
+                mode = f"ближайшие аналоги (<{int(min_sim * 100)}%) + ед.изм."
 
         if not picked:
-            msg = "нет аналога в подписанных сметах"
+            msg = ("нет аналога в подписанных сметах" if not tu else
+                   f"нет аналога с ед. изм. «{unit}» в подписанных сметах")
             ref_text[r] = msg
             unmatched.append({"row": r, "name": name, "unit": unit, "reason": msg})
             rows_out.append({"row": r, "no": no_col, "name": name, "unit": unit,
@@ -1052,8 +1196,11 @@ def fill_target(target_path: str, sources: list[dict], out_path: str,
         pending[(r, c_kos)] = kos
 
         ref = "; ".join(sorted({f"{s['tender']} {s['contractor']}" for s in used}))
-        # R sütunu: kaç reçetenin ortalaması + hangi smetalardan alındığı
-        ref_text[r] = f"ср. по {len(used)} расц.: {ref}"
+        # R sütunu: kaç reçetenin ortalaması + hangi smetalardan alındığı;
+        # birim dönüşümü uygulandıysa kaç reçetede uygulandığı da yazılır.
+        nconv = sum(1 for s in used if s.get("unit_conv"))
+        cnote = f" (из них {nconv} пересчитаны ₽/м→₽/м³ по Ø)" if nconv else ""
+        ref_text[r] = f"ср. по {len(used)} расц.{cnote}: {ref}"
         rows_out.append({"row": r, "no": no_col, "name": name, "unit": unit,
                          "qty": qty, "mat": mat, "smr": smr, "kos": kos,
                          "mat_net": mat_net, "smr_net": smr_net, "kos_net": kos_net,
@@ -1067,6 +1214,7 @@ def fill_target(target_path: str, sources: list[dict], out_path: str,
                          "ref": ref, "mode": mode, "used": len(used),
                          "sources": [{"tender": s["tender"], "contractor": s["contractor"],
                                       "name": s["name"], "unit": s["unit"],
+                                      "unit_conv": s.get("unit_conv"),
                                       "mat": s["mat"], "smr": s["smr"], "kos": s["kos"]}
                                      for s in used]})
 

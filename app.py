@@ -18,7 +18,7 @@ import tempfile
 import traceback
 import webbrowser
 from datetime import datetime
-from threading import Timer
+from threading import Thread, Timer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -34,6 +34,11 @@ from flask import (Flask, request, render_template, send_file,
 from werkzeug.utils import secure_filename
 
 import core
+
+try:
+    import md2pdf
+except Exception:            # нет пакета markdown — работаем без выгрузки в PDF
+    md2pdf = None
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 WORK = os.path.join(BASE, "work")        # geçici çalışma alanı
@@ -115,6 +120,14 @@ def _guess_srcdir() -> str:
     return d if glob.glob(os.path.join(d, "*.xlsx")) else ""
 
 
+def _bg_prefill(bg: dict) -> dict:
+    """Form kutularının ön dolgusu: varsayılan < tablo ipucu < BG_FORCED."""
+    vals = {**core.BG_DEFAULTS, **(bg.get("hints") or {})}
+    for k in core.BG_FORCED:                   # tablodakini yok say
+        vals[k] = core.BG_DEFAULTS[k]
+    return vals
+
+
 def _stage_view() -> dict:
     """«Input adımı» ekranı için veriler: tespit edilen yıllar, gerekli oranlar."""
     files = STAGE.get("years", [])
@@ -130,8 +143,9 @@ def _stage_view() -> dict:
             "base_fraction": round(now.timetuple().tm_yday / 365 * 100),
             "cur_year": now.year,
             "bg_rows": bg.get("rows", []),
-            # 6.0 -> «6» (в форме числа без лишнего .0)
-            "bg_hints": {k: f"{v:g}" for k, v in (bg.get("hints") or {}).items()},
+            # 6.0 -> «6» (в форме числа без лишнего .0); tablodan okunan
+            # değerler varsayılanların üzerine yazar — BG_FORCED alanları hariç
+            "bg_hints": {k: f"{v:g}" for k, v in _bg_prefill(bg).items()},
             "bg_vat": int(core.BG_VAT_DEFAULT * 100)}
 
 
@@ -158,6 +172,7 @@ def _finish(res: dict, out_x: str, out_m: str, min_sim: float, max_use: int):
         "idx": res.get("idx_stats"),
         "bg": res.get("bg"),
     }
+    _prewarm_pdf(LAST["md"])
     return redirect(url_for("result"))
 
 
@@ -324,19 +339,77 @@ def years():
 def result():
     if not LAST:
         return redirect(url_for("index"))
-    return render_template("result.html", r=LAST)
+    # кнопку .pdf показываем, только если есть чем печатать
+    return render_template(
+        "result.html", r=LAST,
+        pdf_ok=md2pdf is not None and md2pdf.find_browser() is not None)
+
+
+def _report_pdf(md_name: str) -> str:
+    """Отчёт .md -> .pdf рядом с ним. Готовый PDF переиспользуется."""
+    md_path = os.path.join(OUTDIR, md_name)
+    pdf_path = os.path.splitext(md_path)[0] + ".pdf"
+
+    if (os.path.isfile(pdf_path)
+            and os.path.getmtime(pdf_path) >= os.path.getmtime(md_path)):
+        return pdf_path
+
+    if md2pdf is None:
+        raise RuntimeError(
+            "Не установлен пакет markdown — печатать PDF нечем.\n"
+            "Выполните: python -m pip install markdown\n"
+            "Отчёт по-прежнему доступен в формате .md.")
+
+    browser = md2pdf.find_browser()
+    if not browser:
+        raise RuntimeError(
+            "Не найден Chrome или Edge — печатать PDF нечем.\n"
+            "Отчёт по-прежнему доступен в формате .md.")
+
+    md2pdf.convert(md_path, OUTDIR, browser, orientation="auto", keep_html=False)
+    return pdf_path
+
+
+def _prewarm_pdf(md_name: str) -> None:
+    """Печатаем PDF заранее, в фоне: к моменту клика файл обычно уже готов.
+
+    Сбой здесь не критичен — /download/pdf просто повторит попытку
+    синхронно и покажет ошибку пользователю.
+    """
+    def job():
+        try:
+            _report_pdf(md_name)
+        except Exception:
+            traceback.print_exc()
+
+    Thread(target=job, daemon=True).start()
 
 
 @app.route("/download/<kind>")
 def download(kind):
     if not LAST:
         abort(404)
-    name = LAST.get("xlsx" if kind == "xlsx" else "md")
-    if not name:
+    if kind not in ("xlsx", "md", "pdf"):
         abort(404)
-    path = os.path.join(OUTDIR, name)
-    if not os.path.isfile(path):
-        abort(404)
+
+    if kind == "pdf":
+        md_name = LAST.get("md")
+        if not md_name or not os.path.isfile(os.path.join(OUTDIR, md_name)):
+            abort(404)
+        try:
+            path = _report_pdf(md_name)
+        except Exception as exc:
+            return render_template("error.html", msg=str(exc),
+                                   tb=traceback.format_exc()), 500
+        name = os.path.basename(path)
+    else:
+        name = LAST.get("xlsx" if kind == "xlsx" else "md")
+        if not name:
+            abort(404)
+        path = os.path.join(OUTDIR, name)
+        if not os.path.isfile(path):
+            abort(404)
+
     return send_file(path, as_attachment=True, download_name=name)
 
 

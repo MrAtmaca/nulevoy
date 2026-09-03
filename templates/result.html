@@ -8,7 +8,12 @@
 
   <div class="dl">
     <a class="btn primary" href="{{ url_for('download', kind='xlsx') }}">⤓ Скачать заполненный .xlsx</a>
+    {% if pdf_ok %}
+    <a class="btn" href="{{ url_for('download', kind='pdf') }}">⤓ Отчёт (.pdf)</a>
+    {% else %}
+    {# печатать PDF нечем — оставляем исходный отчёт, иначе скачать его будет неоткуда #}
     <a class="btn" href="{{ url_for('download', kind='md') }}">⤓ Отчёт (.md)</a>
+    {% endif %}
     <a class="btn ghost" href="{{ url_for('index') }}">← Новый расчёт</a>
   </div>
 
@@ -185,8 +190,12 @@
 </div>
 
 <div class="card muted">
-  <h3>Прочитанные сметы</h3>
-  <table class="grid small">
+  <div class="card-head">
+    <h3>Прочитанные сметы <small>({{ r.src_report|length }})</small></h3>
+    <button type="button" class="btn mini" id="srcToggle"
+            data-target="srcTable" aria-expanded="true">Скрыть</button>
+  </div>
+  <table class="grid small" id="srcTable">
     <tr><th>Файл</th><th>Тендер</th><th>Контрагент</th><th>Позиций</th></tr>
     {% for s in r.src_report %}
     <tr class="{% if s.note != 'ok' %}empty{% endif %}">
@@ -203,6 +212,24 @@
 
 {% block scripts %}
 <script>
+(function () {
+  var btn = document.getElementById('srcToggle');
+  var box = document.getElementById('srcTable');
+  if (!btn || !box) return;
+  var KEY = 'smeta.srcReport.hidden';
+  function apply(hidden) {
+    box.style.display = hidden ? 'none' : '';
+    btn.textContent = hidden ? 'Показать' : 'Скрыть';
+    btn.setAttribute('aria-expanded', hidden ? 'false' : 'true');
+  }
+  apply(localStorage.getItem(KEY) === '1');
+  btn.addEventListener('click', function () {
+    var hidden = box.style.display !== 'none';
+    apply(hidden);
+    localStorage.setItem(KEY, hidden ? '1' : '0');
+  });
+})();
+
 document.getElementById('q').addEventListener('input', function (e) {
   var v = e.target.value.toLowerCase();
   document.querySelectorAll('#rows tbody tr').forEach(function (tr) {

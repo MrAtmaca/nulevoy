@@ -18,10 +18,10 @@ if errorlevel 1 (
   exit /b 1
 )
 
-python -c "import flask, openpyxl" 2>nul
+python -c "import flask, openpyxl, markdown" 2>nul
 if errorlevel 1 (
-  echo   Ustanavlivayu zavisimosti ^(flask, openpyxl^)...
-  python -m pip install --quiet flask openpyxl
+  echo   Ustanavlivayu zavisimosti ^(flask, openpyxl, markdown^)...
+  python -m pip install --quiet flask openpyxl markdown
   if errorlevel 1 (
     echo   [OSHIBKA] Ne udalos ustanovit zavisimosti.
     pause
